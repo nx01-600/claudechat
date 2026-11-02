@@ -1,0 +1,210 @@
+//! Install, turn on/off, and start the daemon in the background.
+//!
+//! "on" means: the daemon starts at Windows login, and every `claude` started from PowerShell
+//! carries the claudechat channel (a profile function adds the flags). "off" undoes both.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, bail};
+
+use crate::paths;
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "claudechat";
+const BEGIN: &str = "# >>> claudechat >>>";
+const END: &str = "# <<< claudechat <<<";
+
+#[cfg(windows)]
+fn no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+}
+
+/// Start `wallenv run -- claudechat daemon` detached, so it outlives the session that started it.
+pub fn spawn_daemon() -> anyhow::Result<()> {
+    let exe = if paths::bin().is_file() { paths::bin() } else { std::env::current_exe()? };
+    let mut cmd = Command::new("wallenv");
+    cmd.args(["run", "--"]).arg(&exe).arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    no_window(&mut cmd);
+    if cmd.spawn().is_err() {
+        // Breakaway is refused when the parent job forbids it; start without it.
+        let mut cmd = Command::new("wallenv");
+        cmd.args(["run", "--"]).arg(&exe).arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000 | 0x0000_0200);
+        }
+        cmd.spawn().context("starting wallenv")?;
+    }
+    Ok(())
+}
+
+fn powershell(script: &str) -> anyhow::Result<String> {
+    let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output()?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The PowerShell function that makes every interactive `claude` carry the channel flags.
+pub fn profile_block() -> String {
+    format!(
+        r#"{BEGIN}
+# Added by `claudechat on`, removed by `claudechat off`. Adds the claudechat (and claudeconnect)
+# channels to interactive Claude Code sessions. Flags go last: they take several values.
+function claude {{
+    $exe = (Get-Command claude -CommandType Application | Select-Object -First 1).Source
+    $pass = @('mcp','config','doctor','update','install','-p','--print','-v','--version','-h','--help')
+    if ($args | Where-Object {{ $pass -contains $_ }}) {{ & $exe @args; return }}
+    $env:CLAUDECONNECT_CHANNEL = '1'
+    $extra = @()
+    $chan = @('server:claudeconnect')
+    if (-not (Test-Path "$HOME\.claudechat\off")) {{
+        $extra = @('--mcp-config', "$HOME\.claudechat\mcp.json", '--settings', "$HOME\.claudechat\settings.json")
+        $chan = @('server:claudechat') + $chan
+    }}
+    & $exe @args @extra --dangerously-load-development-channels @chan
+}}
+{END}"#
+    )
+}
+
+/// Replace (or remove, if `block` is None) the claudechat block in a profile's text.
+pub fn edit_profile(text: &str, block: Option<&str>) -> String {
+    let mut out = match (text.find(BEGIN), text.find(END)) {
+        (Some(a), Some(b)) if b > a => format!("{}{}", &text[..a], &text[b + END.len()..]),
+        _ => text.to_string(),
+    };
+    out = out.trim_end().to_string();
+    if let Some(b) = block {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(b);
+    }
+    out.push('\n');
+    out
+}
+
+fn profiles() -> Vec<std::path::PathBuf> {
+    let mut v = vec![];
+    if let Ok(p) = powershell("$PROFILE.CurrentUserCurrentHost") {
+        v.push(p.into());
+    }
+    if Command::new("pwsh").arg("-v").output().is_ok() {
+        if let Ok(out) = Command::new("pwsh").args(["-NoProfile", "-Command", "$PROFILE.CurrentUserCurrentHost"]).output() {
+            v.push(String::from_utf8_lossy(&out.stdout).trim().into());
+        }
+    }
+    v
+}
+
+fn write_profiles(block: Option<&str>) -> anyhow::Result<()> {
+    for p in profiles() {
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        if block.is_none() && !text.contains(BEGIN) {
+            continue;
+        }
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&p, edit_profile(&text, block))?;
+        println!("[ok] {} {}", if block.is_some() { "updated" } else { "cleaned" }, p.display());
+    }
+    Ok(())
+}
+
+fn write_configs(exe: &Path) -> anyhow::Result<()> {
+    let exe = exe.to_string_lossy();
+    let mcp = serde_json::json!({"mcpServers": {"claudechat": {"command": exe, "args": ["mcp"]}}});
+    std::fs::write(paths::home().join("mcp.json"), serde_json::to_string_pretty(&mcp)?)?;
+    let hook = format!("\"{exe}\" hook");
+    let settings = serde_json::json!({"hooks": {"Notification": [
+        {"matcher": "idle_prompt", "hooks": [{"type": "command", "command": hook, "timeout": 5}]}
+    ]}});
+    std::fs::write(paths::home().join("settings.json"), serde_json::to_string_pretty(&settings)?)?;
+    Ok(())
+}
+
+/// Copy this exe to ~/.claudechat/bin. A running copy is renamed aside first (Windows locks it).
+pub fn install() -> anyhow::Result<()> {
+    let src = std::env::current_exe()?;
+    let dst = paths::bin();
+    std::fs::create_dir_all(dst.parent().unwrap())?;
+    if src != dst {
+        if dst.exists() {
+            let old = dst.with_extension("old.exe");
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&dst, &old).context("moving the old claudechat.exe aside")?;
+        }
+        std::fs::copy(&src, &dst)?;
+    }
+    write_configs(&dst)?;
+    println!("[ok] installed {}", dst.display());
+    ensure_on_path(dst.parent().unwrap())?;
+    Ok(())
+}
+
+/// Add the bin folder to the user PATH so `claudechat` works from any new terminal.
+fn ensure_on_path(dir: &Path) -> anyhow::Result<()> {
+    let d = dir.display();
+    let script = format!(
+        "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not (($p -split ';') -contains '{d}')) {{ [Environment]::SetEnvironmentVariable('Path', ($(if ($p) {{ \"$p;\" }}) + '{d}'), 'User'); 'added' }}"
+    );
+    if powershell(&script)? == "added" {
+        println!("[ok] added {d} to your PATH (open a new terminal)");
+    }
+    Ok(())
+}
+
+pub async fn on() -> anyhow::Result<()> {
+    install()?;
+    let exe = paths::bin();
+    let cmdline = format!("conhost.exe --headless wallenv.exe run -- \"{}\" daemon", exe.display());
+    let st = Command::new("reg").args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &cmdline, "/f"]).output()?;
+    if !st.status.success() {
+        bail!("reg add failed: {}", String::from_utf8_lossy(&st.stderr));
+    }
+    println!("[ok] starts at Windows login");
+    let _ = std::fs::remove_file(paths::off_file());
+    write_profiles(Some(&profile_block()))?;
+    if crate::ipc::connect().is_err() {
+        spawn_daemon()?;
+        println!("[ok] daemon started");
+    }
+    println!("claudechat is ON. Open a new PowerShell window and run `claude` as usual.");
+    Ok(())
+}
+
+pub async fn off() -> anyhow::Result<()> {
+    std::fs::create_dir_all(paths::home())?;
+    std::fs::write(paths::off_file(), "")?;
+    let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]).output();
+    write_profiles(None)?;
+    let _ = crate::ipc::oneshot(&crate::ipc::Msg::Quit, false).await;
+    println!("claudechat is OFF. New `claude` sessions start without it.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_edit_is_idempotent_and_removable() {
+        let base = "Set-Alias ll ls\n";
+        let once = edit_profile(base, Some("# >>> claudechat >>>\nX\n# <<< claudechat <<<"));
+        let twice = edit_profile(&once, Some("# >>> claudechat >>>\nX\n# <<< claudechat <<<"));
+        assert_eq!(once, twice);
+        assert!(once.starts_with("Set-Alias ll ls"));
+        assert_eq!(edit_profile(&once, None), base);
+        assert!(profile_block().contains("--dangerously-load-development-channels @chan"));
+    }
+}

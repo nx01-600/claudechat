@@ -1,7 +1,7 @@
 claudechat
 Copyright 2026 Nicolas Carreño
 
-The Matrix channel in channel/ is derived from Claude-Matrix-Channel by Bakhtarian
+The first version of this channel was derived from Claude-Matrix-Channel by Bakhtarian
 (https://github.com/Bakhtarian/Claude-Matrix-Channel), licensed under the Apache License 2.0.
-channel/crypto.ts and channel/crypto-persist.ts are copied unchanged; channel/server.ts and
-channel/lib.ts were modified (per-session rooms and devices, single owner, Google Drive sharing).
+The current Rust implementation keeps its ideas (permission relay, owner-only access,
+prompt-injection guidance) and was rewritten from scratch.
