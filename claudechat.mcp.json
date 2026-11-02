@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "claudechat": {
+      "command": "bun",
+      "args": ["C:/Users/nicol/Documents/importante_nicolas/nct/proyectos/claudechat/channel/server.ts"]
+    }
+  }
+}
