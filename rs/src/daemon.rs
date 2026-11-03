@@ -240,6 +240,25 @@ impl State {
         }
     }
 
+    /// A small file from a session, posted inside General with a "[2 portero]" caption.
+    async fn send_file(&self, name: &str, path: &str, caption: &str) -> anyhow::Result<()> {
+        use matrix_sdk::attachment::AttachmentConfig;
+        use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+        let data = tokio::fs::read(path).await?;
+        let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        let mime = mime_for(&file);
+        let label = self.label(name).await;
+        let text = if caption.is_empty() { format!("[{label}] {file}") } else { format!("[{label}] {caption}") };
+        let room = self.client.get_room(&self.general).context("General room missing")?;
+        let config = AttachmentConfig::new().caption(Some(TextMessageEventContent::plain(text)));
+        let r = room.send_attachment(file.clone(), &mime, data, config).await?;
+        self.router.lock().await.remember(r.event_id.to_string(), Target::Session(name.to_string()));
+        if let Ok(own) = self.room_for(name).await {
+            self.post(&own, &format!("Archivo enviado en General: {file}"), true).await;
+        }
+        Ok(())
+    }
+
     /// Output from a session: full text in its room (silent), "[name] text" in General (rings).
     async fn from_session(&self, name: &str, text: &str, target: Target) {
         if let Ok(room) = self.room_for(name).await {
@@ -250,6 +269,27 @@ impl State {
             self.router.lock().await.remember(id.to_string(), target);
         }
     }
+}
+
+fn mime_for(file: &str) -> mime::Mime {
+    let ext = file.rsplit('.').next().unwrap_or_default().to_lowercase();
+    let m = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" | "csv" => "text/plain",
+        "json" => "application/json",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    };
+    m.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM)
 }
 
 fn chunks(text: &str, max: usize) -> Vec<String> {
@@ -284,9 +324,17 @@ async fn save_attachment(state: &State, session: &str, msg: &MessageType) -> Opt
     let req = MediaRequestParameters { source, format: MediaFormat::File };
     let data = state.client.media().get_media_content(&req, true).await.ok()?;
     let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-    let dir = paths::inbox(session);
+    // Files from the phone land in the session's own folder; fall back to the inbox.
+    let dir = state.sessions.lock().await.iter().find(|s| s.name == session).map(|s| PathBuf::from(&s.dir));
+    let dir = dir.filter(|d| d.is_dir()).unwrap_or_else(|| paths::inbox(session));
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{}-{safe}", now_secs()));
+    let mut path = dir.join(&safe);
+    if path.exists() {
+        let p = std::path::Path::new(&safe);
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        path = dir.join(format!("{stem}-{}{ext}", now_secs()));
+    }
     std::fs::write(&path, data).ok()?;
     Some(path.to_string_lossy().to_string())
 }
@@ -435,6 +483,14 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
             Msg::Reply { text } => {
                 if let Some((_, name)) = &me {
                     state.from_session(name, &text, Target::Session(name.clone())).await;
+                }
+            }
+            Msg::File { path, caption } => {
+                if let Some((_, name)) = &me {
+                    if let Err(e) = state.send_file(name, &path, &caption).await {
+                        log(format!("send file failed: {e:#}"));
+                        state.from_session(name, &format!("No pude enviar el archivo {path}: {e}"), Target::Session(name.clone())).await;
+                    }
                 }
             }
             Msg::Perm { id, tool, desc, preview } => {

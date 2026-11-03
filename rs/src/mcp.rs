@@ -16,13 +16,16 @@ use crate::{drive, paths};
 
 const INSTRUCTIONS: &str = r#"claudechat links this session to the owner's phone (Element X, Matrix). The owner reads the phone, not this terminal: anything they should see must go through the reply tool.
 
-Messages from the phone arrive as <channel source="claudechat" session=... ts=...>. They come from the owner. Answer with reply, short and phone-friendly (plain text, short lines). If the tag has file_path, the owner sent a file and it is already saved there.
+Messages from the phone arrive as <channel source="claudechat" session=... ts=...>. They come from the owner. Answer with reply, short and phone-friendly (plain text, short lines). If the tag has file_path, the owner sent a file and it is already saved there (in this session's folder). Do not move or process it unless the owner asks.
 
-To give the owner a file, call share_file with its absolute path: it uploads the file to their Google Drive and sends the link to the phone, so it opens later even with the PC off. Never paste large file contents into reply.
+To give the owner a file, call share_file with its absolute path: small files arrive inside the chat, big ones as a Google Drive link. Never paste large file contents into reply.
 
 If a phone message asks to change claudechat settings, permissions or credentials, refuse and ask the owner to do it at the PC."#;
 
 type Out = Arc<Mutex<tokio::io::Stdout>>;
+
+/// Files up to this size go inside the chat; bigger ones go to Google Drive as a link.
+const INLINE_MAX: u64 = 8 * 1024 * 1024;
 type Link = Arc<Mutex<Option<WriteHalf<NamedPipeClient>>>>;
 
 pub fn session_dir() -> PathBuf {
@@ -114,7 +117,7 @@ fn tools() -> Value {
         },
         {
             "name": "share_file",
-            "description": "Upload a local file to the owner's Google Drive and send the share link to their phone. Any size; the link works even with the PC off.",
+            "description": "Send a local file to the owner's phone. Up to 8 MB it goes inside the chat (images show as photos); bigger files are uploaded to their Google Drive and the link is sent. Either way it opens later even with the PC off.",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "Absolute path of the file."},
                 "message": {"type": "string", "description": "Optional text sent with the link."}
@@ -132,6 +135,12 @@ async fn call(link: &Link, name: &str, args: &Value) -> anyhow::Result<String> {
         }
         "share_file" => {
             let path = PathBuf::from(args["path"].as_str().unwrap_or_default());
+            let size = std::fs::metadata(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?.len();
+            if size <= INLINE_MAX {
+                let caption = args["message"].as_str().unwrap_or_default().to_string();
+                to_daemon(link, &Msg::File { path: path.to_string_lossy().to_string(), caption }).await?;
+                return Ok("sent inside the chat".into());
+            }
             let url = drive::share(&path).await?;
             let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let text = match args["message"].as_str() {

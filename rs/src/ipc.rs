@@ -12,6 +12,8 @@ pub enum Msg {
     // shim -> daemon
     Hello { name: String, dir: String },
     Reply { text: String },
+    /// A small file to post inside the chat (images show as photos).
+    File { path: String, caption: String },
     Perm { id: String, tool: String, desc: String, preview: String },
     // hook -> daemon
     Hook { dir: String, text: String },

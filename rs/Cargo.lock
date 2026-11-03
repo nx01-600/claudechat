@@ -391,6 +391,7 @@ dependencies = [
  "dirs",
  "libsqlite3-sys",
  "matrix-sdk",
+ "mime",
  "rand 0.10.3",
  "serde",
  "serde_json",
