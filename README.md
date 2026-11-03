@@ -24,7 +24,7 @@ One Rust binary, `claudechat.exe`:
 
 | Part | What it does | Cost |
 |---|---|---|
-| `daemon` | Always-on Matrix bridge: one login, one end-to-end encrypted device, rooms, routing | ~20-40 MB, idle CPU ~0 |
+| `daemon` | Matrix bridge: one login, one end-to-end encrypted device, rooms, routing. Started by the first session, exits 60 s after the last one closes | ~20-40 MB, idle CPU ~0 |
 | `mcp` | Channel server Claude Code starts in each session; talks to the daemon over a named pipe and starts it if needed | ~2 MB private |
 | `hook` | Forwards idle notifications to the daemon, exits at once | - |
 
@@ -44,7 +44,7 @@ sessions (Claude Code shows its development-channels notice once per launch). `c
 4. `cd rs && cargo build --release && target/release/claudechat on`
 5. Accept the room invites in Element X.
 
-`claudechat off` removes the profile function and the login autostart and stops the daemon.
+`claudechat off` removes the profile function and stops the daemon. Nothing runs at Windows login.
 `claudechat status` shows the daemon and open sessions. Logs: `~/.claudechat/daemon.log`.
 
 ## Tests

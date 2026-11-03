@@ -1,7 +1,8 @@
 //! Install, turn on/off, and start the daemon in the background.
 //!
-//! "on" means: the daemon starts at Windows login, and every `claude` started from PowerShell
-//! carries the claudechat channel (a profile function adds the flags). "off" undoes both.
+//! "on" means: every `claude` started from PowerShell carries the claudechat channel (a profile
+//! function adds the flags). The daemon is started on demand by the first session and exits a
+//! minute after the last one closes. "off" undoes it.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -166,20 +167,11 @@ fn ensure_on_path(dir: &Path) -> anyhow::Result<()> {
 
 pub async fn on() -> anyhow::Result<()> {
     install()?;
-    let exe = paths::bin();
-    let cmdline = format!("conhost.exe --headless wallenv.exe run -- \"{}\" daemon", exe.display());
-    let st = Command::new("reg").args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &cmdline, "/f"]).output()?;
-    if !st.status.success() {
-        bail!("reg add failed: {}", String::from_utf8_lossy(&st.stderr));
-    }
-    println!("[ok] starts at Windows login");
+    // Older versions started at Windows login; the daemon now follows the sessions instead.
+    let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]).output();
     let _ = std::fs::remove_file(paths::off_file());
     write_profiles(Some(&profile_block()))?;
-    if crate::ipc::connect().is_err() {
-        spawn_daemon()?;
-        println!("[ok] daemon started");
-    }
-    println!("claudechat is ON. Open a new PowerShell window and run `claude` as usual.");
+    println!("claudechat is ON. Open a new PowerShell window and run `claude` as usual: it starts with the first session and stops a minute after the last one.");
     Ok(())
 }
 

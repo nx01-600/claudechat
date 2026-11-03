@@ -35,6 +35,9 @@ use crate::router::{Action, Router, Target, parse_verdict};
 
 const GENERAL: &str = "General";
 const OFFLINE_GRACE: Duration = Duration::from_secs(30);
+/// The daemon only lives while Claude Code sessions are open: it exits after this long with none
+/// (longer than OFFLINE_GRACE, so the last "desconectada" notice still goes out).
+const IDLE_EXIT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 30_000;
 
 struct Sess {
@@ -490,8 +493,18 @@ pub async fn run() -> anyhow::Result<()> {
 
     let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
     log("daemon ready");
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut empty_since = Some(Instant::now());
     loop {
         tokio::select! {
+            _ = tick.tick() => {
+                if !state.sessions.lock().await.is_empty() {
+                    empty_since = None;
+                } else if empty_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_EXIT {
+                    log("no Claude Code sessions left, exiting");
+                    return Ok(());
+                }
+            }
             r = server.connect() => {
                 if let Err(e) = r {
                     log(format!("pipe error: {e}"));
