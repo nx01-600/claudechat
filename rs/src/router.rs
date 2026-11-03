@@ -18,8 +18,8 @@ pub enum Target {
 pub enum Action {
     /// Deliver these texts, in order, to one session.
     Deliver { session: String, texts: Vec<String> },
-    /// Ask which session; options are the online session names.
-    Ask { options: Vec<String> },
+    /// Ask which session; options are the online sessions with their numbers.
+    Ask { options: Vec<(u32, String)> },
     Verdict { request_id: String, allow: bool },
     ListSessions,
     Sticky { session: String },
@@ -58,9 +58,32 @@ fn yes_no(w: &str) -> Option<bool> {
     }
 }
 
-fn find<'a>(online: &'a [String], name: &str) -> Option<&'a String> {
-    let name = name.trim().to_lowercase();
-    online.iter().find(|s| s.to_lowercase() == name)
+/// Online sessions with the number shown next to their name on the phone.
+pub type Online = [(u32, String)];
+
+/// Exact name only ("okun, ..." must not catch "ok, hazlo").
+fn find_exact(online: &Online, key: &str) -> Option<String> {
+    let key = key.trim().to_lowercase();
+    online.iter().find(|(_, s)| s.to_lowercase() == key).map(|(_, s)| s.clone())
+}
+
+/// Number, exact name, or a prefix that matches exactly one session ("2", "mayordomo", "may").
+fn find(online: &Online, key: &str) -> Option<String> {
+    let key = key.trim().to_lowercase();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Ok(n) = key.parse::<u32>() {
+        return online.iter().find(|(num, _)| *num == n).map(|(_, s)| s.clone());
+    }
+    if let Some(s) = find_exact(online, &key) {
+        return Some(s);
+    }
+    let mut hits = online.iter().filter(|(_, s)| s.to_lowercase().starts_with(&key));
+    match (hits.next(), hits.next()) {
+        (Some((_, s)), None) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 impl Router {
@@ -91,7 +114,7 @@ impl Router {
         Action::Deliver { session: session.to_string(), texts }
     }
 
-    pub fn on_general(&mut self, online: &[String], text: &str, reply_to: Option<&str>, now: Instant) -> Action {
+    pub fn on_general(&mut self, online: &Online, text: &str, reply_to: Option<&str>, now: Instant) -> Action {
         let t = text.trim();
         let target = reply_to.and_then(|id| self.targets.get(id)).cloned();
 
@@ -108,7 +131,6 @@ impl Router {
         if let Some(name) = lower.strip_prefix("usar ") {
             return match find(online, name) {
                 Some(s) => {
-                    let s = s.clone();
                     self.sticky = Some((s.clone(), now));
                     if self.pending.is_empty() {
                         Action::Sticky { session: s }
@@ -125,30 +147,32 @@ impl Router {
 
         // Answer to "¿A cuál?": a number or a name, typed or as a reply to the question.
         if self.asking || target == Some(Target::Question) {
-            let pick = t.parse::<usize>().ok().and_then(|n| online.get(n.wrapping_sub(1))).or_else(|| find(online, t));
-            if let Some(s) = pick.cloned() {
+            if let Some(s) = find(online, t) {
                 return self.deliver(&s, now, None);
             }
         }
 
+        let is_online = |s: &str| online.iter().any(|(_, n)| n == s);
         if let Some(Target::Session(s)) = &target {
-            if online.contains(s) {
+            if is_online(s) {
                 let s = s.clone();
                 return self.deliver(&s, now, Some(t.to_string()));
             }
         }
-        if let Some((prefix, rest)) = t.split_once([':', ',']) {
-            if let Some(s) = find(online, prefix) {
-                let s = s.clone();
-                return self.deliver(&s, now, Some(rest.trim().to_string()));
-            }
+        // "2: ...", "may: ...", "mayordomo: ..." or "mayordomo, ..."
+        let picked = t
+            .split_once(':')
+            .and_then(|(k, rest)| find(online, k).map(|s| (s, rest)))
+            .or_else(|| t.split_once(',').and_then(|(k, rest)| find_exact(online, k).map(|s| (s, rest))));
+        if let Some((s, rest)) = picked {
+            return self.deliver(&s, now, Some(rest.trim().to_string()));
         }
         if online.len() == 1 && !self.asking {
-            let s = online[0].clone();
+            let s = online[0].1.clone();
             return self.deliver(&s, now, Some(t.to_string()));
         }
         if let Some((s, at)) = self.sticky.clone() {
-            if now.duration_since(at) < STICKY_FOR && online.contains(&s) && !self.asking {
+            if now.duration_since(at) < STICKY_FOR && is_online(&s) && !self.asking {
                 return self.deliver(&s, now, Some(t.to_string()));
             }
         }
@@ -162,8 +186,12 @@ impl Router {
 mod tests {
     use super::*;
 
-    fn names(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+    fn on(v: &[&str]) -> Vec<(u32, String)> {
+        v.iter().enumerate().map(|(i, s)| (i as u32 + 1, s.to_string())).collect()
+    }
+
+    fn dl(session: &str, texts: &[&str]) -> Action {
+        Action::Deliver { session: session.into(), texts: texts.iter().map(|s| s.to_string()).collect() }
     }
 
     #[test]
@@ -179,8 +207,7 @@ mod tests {
     #[test]
     fn single_session_goes_straight() {
         let mut r = Router::default();
-        let a = r.on_general(&names(&["okun"]), "hola", None, Instant::now());
-        assert_eq!(a, Action::Deliver { session: "okun".into(), texts: vec!["hola".into()] });
+        assert_eq!(r.on_general(&on(&["okun"]), "hola", None, Instant::now()), dl("okun", &["hola"]));
     }
 
     #[test]
@@ -192,62 +219,80 @@ mod tests {
     #[test]
     fn several_sessions_ask_then_flush_pending() {
         let mut r = Router::default();
-        let on = names(&["okun", "web"]);
+        let o = on(&["okun", "web"]);
         let now = Instant::now();
-        assert_eq!(r.on_general(&on, "uno", None, now), Action::Ask { options: on.clone() });
-        assert_eq!(r.on_general(&on, "dos", None, now), Action::Ask { options: on.clone() });
-        let a = r.on_general(&on, "2", None, now);
-        assert_eq!(a, Action::Deliver { session: "web".into(), texts: vec!["uno".into(), "dos".into()] });
-        // sticky now
-        let a = r.on_general(&on, "tres", None, now);
-        assert_eq!(a, Action::Deliver { session: "web".into(), texts: vec!["tres".into()] });
+        assert_eq!(r.on_general(&o, "uno", None, now), Action::Ask { options: o.clone() });
+        assert_eq!(r.on_general(&o, "dos", None, now), Action::Ask { options: o.clone() });
+        assert_eq!(r.on_general(&o, "2", None, now), dl("web", &["uno", "dos"]));
+        assert_eq!(r.on_general(&o, "tres", None, now), dl("web", &["tres"]));
         // a bare number is a normal message when nothing was asked
-        let a = r.on_general(&on, "1", None, now);
-        assert_eq!(a, Action::Deliver { session: "web".into(), texts: vec!["1".into()] });
+        assert_eq!(r.on_general(&o, "1", None, now), dl("web", &["1"]));
+    }
+
+    #[test]
+    fn numbers_follow_the_session_not_the_position() {
+        let mut r = Router::default();
+        let o = vec![(1, "okun".to_string()), (3, "web".to_string())];
+        let now = Instant::now();
+        assert_eq!(r.on_general(&o, "3: hola", None, now), dl("web", &["hola"]));
+        assert_eq!(r.on_general(&o, "1:hola", None, now), dl("okun", &["hola"]));
+        assert!(matches!(r.on_general(&o, "usar 2", None, now), Action::Unknown { .. }));
+    }
+
+    #[test]
+    fn prefixes() {
+        let mut r = Router::default();
+        let o = on(&["mayordomo", "claudechat", "claudeconnect"]);
+        let now = Instant::now();
+        assert_eq!(r.on_general(&o, "may: hola", None, now), dl("mayordomo", &["hola"]));
+        assert_eq!(r.on_general(&o, "m: hola", None, now), dl("mayordomo", &["hola"]));
+        assert_eq!(r.on_general(&o, "claudechat: x", None, now), dl("claudechat", &["x"]));
+        // ambiguous prefix: not a target, the whole text stays a message (sticky = claudechat)
+        assert_eq!(r.on_general(&o, "claude: x", None, now), dl("claudechat", &["claude: x"]));
+        // commas only take exact names
+        assert_eq!(r.on_general(&o, "mayordomo, hola", None, now), dl("mayordomo", &["hola"]));
+        assert_eq!(r.on_general(&o, "may, hola", None, now), dl("mayordomo", &["may, hola"]));
+        // a colon inside a sentence is not a target
+        assert_eq!(r.on_general(&o, "mira esto: hola", None, now), dl("mayordomo", &["mira esto: hola"]));
     }
 
     #[test]
     fn sticky_expires() {
         let mut r = Router::default();
-        let on = names(&["okun", "web"]);
+        let o = on(&["okun", "web"]);
         let t0 = Instant::now();
-        r.on_general(&on, "usar okun", None, t0);
+        r.on_general(&o, "usar okun", None, t0);
         let later = t0 + STICKY_FOR + Duration::from_secs(1);
-        assert!(matches!(r.on_general(&on, "hola", None, later), Action::Ask { .. }));
+        assert!(matches!(r.on_general(&o, "hola", None, later), Action::Ask { .. }));
     }
 
     #[test]
-    fn prefix_and_reply_routing() {
+    fn reply_routing() {
         let mut r = Router::default();
-        let on = names(&["okun", "web"]);
+        let o = on(&["okun", "web"]);
         let now = Instant::now();
-        let a = r.on_general(&on, "OKUN: corre los tests", None, now);
-        assert_eq!(a, Action::Deliver { session: "okun".into(), texts: vec!["corre los tests".into()] });
         r.remember("$e1".into(), Target::Session("web".into()));
-        let a = r.on_general(&on, "dale", Some("$e1"), now);
-        assert_eq!(a, Action::Deliver { session: "web".into(), texts: vec!["dale".into()] });
-        // unknown reply target with several sessions and no sticky... sticky is web now
+        assert_eq!(r.on_general(&o, "dale", Some("$e1"), now), dl("web", &["dale"]));
         r.forget_session("web");
-        assert!(matches!(r.on_general(&on, "x", Some("$missing"), now), Action::Ask { .. }));
+        assert!(matches!(r.on_general(&o, "x", Some("$missing"), now), Action::Ask { .. }));
     }
 
     #[test]
     fn permission_reply() {
         let mut r = Router::default();
         r.remember("$p".into(), Target::Perm("abcde".into()));
-        let a = r.on_general(&names(&["okun"]), "si", Some("$p"), Instant::now());
+        let a = r.on_general(&on(&["okun"]), "si", Some("$p"), Instant::now());
         assert_eq!(a, Action::Verdict { request_id: "abcde".into(), allow: true });
     }
 
     #[test]
     fn usar_flushes_pending_and_unknown_names() {
         let mut r = Router::default();
-        let on = names(&["okun", "web"]);
+        let o = on(&["okun", "web"]);
         let now = Instant::now();
-        r.on_general(&on, "hola", None, now);
-        let a = r.on_general(&on, "usar okun", None, now);
-        assert_eq!(a, Action::Deliver { session: "okun".into(), texts: vec!["hola".into()] });
-        assert!(matches!(r.on_general(&on, "usar nada", None, now), Action::Unknown { .. }));
+        r.on_general(&o, "hola", None, now);
+        assert_eq!(r.on_general(&o, "usar ok", None, now), dl("okun", &["hola"]));
+        assert!(matches!(r.on_general(&o, "usar nada", None, now), Action::Unknown { .. }));
     }
 
     #[test]

@@ -42,6 +42,8 @@ const CHUNK: usize = 30_000;
 
 struct Sess {
     id: u64,
+    /// Short number shown on the phone ("2: hola" reaches it). Kept while the session is open.
+    num: u32,
     name: String,
     dir: String,
     tx: mpsc::UnboundedSender<Msg>,
@@ -59,6 +61,8 @@ struct State {
     perms: Mutex<HashMap<String, String>>,
     /// names that went offline less than OFFLINE_GRACE ago (no notice yet)
     leaving: Mutex<HashSet<String>>,
+    /// last number each session name had, so a restarted session gets its number back
+    last_num: Mutex<HashMap<String, u32>>,
     next_id: AtomicU64,
 }
 
@@ -195,8 +199,20 @@ impl State {
         self.post(&self.general, text, true).await;
     }
 
-    async fn online(&self) -> Vec<String> {
-        self.sessions.lock().await.iter().map(|s| s.name.clone()).collect()
+    async fn online(&self) -> Vec<(u32, String)> {
+        let mut v: Vec<(u32, String)> = self.sessions.lock().await.iter().map(|s| (s.num, s.name.clone())).collect();
+        v.sort();
+        v
+    }
+
+    /// "2 mayordomo", or just the name if it is not online.
+    async fn label(&self, name: &str) -> String {
+        let num = self.sessions.lock().await.iter().find(|s| s.name == name).map(|s| s.num);
+        let num = num.or_else(|| self.last_num.try_lock().ok().and_then(|m| m.get(name).copied()));
+        match num {
+            Some(n) => format!("{n} {name}"),
+            None => name.to_string(),
+        }
     }
 
     async fn deliver(&self, session: &str, texts: Vec<String>, meta: Map<String, Value>) -> bool {
@@ -229,7 +245,8 @@ impl State {
         if let Ok(room) = self.room_for(name).await {
             self.post(&room, text, true).await;
         }
-        if let Some(id) = self.post(&self.general, &format!("[{name}] {text}"), false).await {
+        let label = self.label(name).await;
+        if let Some(id) = self.post(&self.general, &format!("[{label}] {text}"), false).await {
             self.router.lock().await.remember(id.to_string(), target);
         }
     }
@@ -319,6 +336,16 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
     }
 
     let online = state.online().await;
+    // "portero: ..." for a known session that is not open: say so instead of sending it elsewhere.
+    if let Some((key, _)) = body.split_once(':') {
+        let key = key.trim().to_lowercase();
+        let known = state.rooms.lock().await.contains_key(&key);
+        let is_on = online.iter().any(|(_, s)| *s == key);
+        if known && key != GENERAL.to_lowercase() && !is_on {
+            state.general_notice(&format!("La sesión {key} no está abierta. No envié el mensaje.")).await;
+            return;
+        }
+    }
     let action = state.router.lock().await.on_general(&online, &body, reply_to.as_deref(), Instant::now());
     match action {
         Action::Deliver { session, texts } => {
@@ -329,7 +356,7 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
             state.react(&room_id, ev.event_id.clone(), &format!("→ {session}")).await;
         }
         Action::Ask { options } => {
-            let list: Vec<String> = options.iter().enumerate().map(|(i, s)| format!("{}) {s}", i + 1)).collect();
+            let list: Vec<String> = options.iter().map(|(n, s)| format!("{n}) {s}")).collect();
             let q = format!("¿A cuál sesión? {}\nResponde con el número o el nombre.", list.join("  "));
             if let Some(id) = state.post(&room_id, &q, true).await {
                 state.router.lock().await.remember(id.to_string(), Target::Question);
@@ -340,7 +367,12 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
             state.general_notice(&t).await;
         }
         Action::ListSessions => {
-            let t = if online.is_empty() { "No hay sesiones abiertas.".to_string() } else { format!("Sesiones abiertas: {}", online.join(", ")) };
+            let list: Vec<String> = online.iter().map(|(n, s)| format!("{n}) {s}")).collect();
+            let t = if online.is_empty() {
+                "No hay sesiones abiertas.".to_string()
+            } else {
+                format!("Sesiones abiertas: {}\nEscribe \"número: mensaje\" o \"nombre: mensaje\" (basta el inicio del nombre).", list.join("  "))
+            };
             state.general_notice(&t).await;
         }
         Action::Sticky { session } => state.general_notice(&format!("Ahora los mensajes van a {session} (10 min).")).await,
@@ -376,7 +408,14 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                         n = format!("{name}-{i}");
                         i += 1;
                     }
-                    sessions.push(Sess { id, name: n.clone(), dir, tx: tx.clone() });
+                    let mut last = state.last_num.lock().await;
+                    let taken = |k: u32| sessions.iter().any(|s| s.num == k);
+                    let num = match last.get(&n) {
+                        Some(&k) if !taken(k) => k,
+                        _ => (1..).find(|&k| !taken(k)).unwrap_or(1),
+                    };
+                    last.insert(n.clone(), num);
+                    sessions.push(Sess { id, num, name: n.clone(), dir, tx: tx.clone() });
                     n
                 };
                 let _ = tx.send(Msg::Assigned { name: name.clone() });
@@ -385,10 +424,11 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                 if !quiet {
                     let st = state.clone();
                     tokio::spawn(async move {
+                        let label = st.label(&name).await;
                         if let Ok(room) = st.room_for(&name).await {
-                            st.post(&room, &format!("Sesión {name} conectada."), true).await;
+                            st.post(&room, &format!("Sesión {label} conectada."), true).await;
                         }
-                        st.general_notice(&format!("Sesión {name} conectada.")).await;
+                        st.general_notice(&format!("Sesión {label} conectada.")).await;
                     });
                 }
             }
@@ -412,7 +452,7 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
             }
             Msg::Status => {
                 let online = state.online().await;
-                let _ = tx.send(Msg::Info { text: format!("running as {}, sessions: {}", state.me, online.join(", ")) });
+                let _ = tx.send(Msg::Info { text: format!("running as {}, sessions: {}", state.me, online.iter().map(|(n, s)| format!("{n} {s}")).collect::<Vec<_>>().join(", ")) });
             }
             Msg::Quit => {
                 let _ = quit.send(());
@@ -471,6 +511,7 @@ pub async fn run() -> anyhow::Result<()> {
         router: Default::default(),
         perms: Default::default(),
         leaving: Default::default(),
+        last_num: Default::default(),
         next_id: AtomicU64::new(1),
     });
     state.save_rooms().await;

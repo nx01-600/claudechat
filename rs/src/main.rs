@@ -14,13 +14,14 @@ use std::time::Duration;
 
 const HELP: &str = "claudechat - Claude Code sessions in your phone (Matrix / Element X)
 
-  claudechat on       install, start at login, add the channel to every `claude` (PowerShell)
+  claudechat on       install and add the channel to every `claude` (PowerShell)
   claudechat off      undo `on` and stop the daemon
   claudechat status   is the daemon running, which sessions are online
   claudechat install  copy this build to ~/.claudechat/bin and refresh its configs
+  claudechat restart  stop the daemon; open sessions start the new build within seconds
 
 Used internally:
-  claudechat daemon   the always-on Matrix bridge (run through `wallenv run --`)
+  claudechat daemon   the Matrix bridge, alive while sessions are open (run through `wallenv run --`)
   claudechat mcp      the channel server Claude Code starts in each session
   claudechat hook     Notification hook: forwards \"Claude is waiting\" to the phone";
 
@@ -52,6 +53,11 @@ async fn main() -> anyhow::Result<()> {
                 Ok(Ok(Some(ipc::Msg::Info { text }))) => println!("daemon: {text}"),
                 _ => println!("daemon: not running (log: {})", paths::log().display()),
             }
+            Ok(())
+        }
+        "restart" => {
+            let _ = ipc::oneshot(&ipc::Msg::Quit, false).await;
+            println!("daemon stopped; open sessions restart it within seconds");
             Ok(())
         }
         "on" => setup::on().await,

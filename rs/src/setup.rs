@@ -141,8 +141,16 @@ pub fn install() -> anyhow::Result<()> {
     std::fs::create_dir_all(dst.parent().unwrap())?;
     if src != dst {
         if dst.exists() {
-            let old = dst.with_extension("old.exe");
-            let _ = std::fs::remove_file(&old);
+            // Old copies may still be running (open sessions): give each a unique name and
+            // delete the ones no longer in use.
+            let dir = dst.parent().unwrap();
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with("claudechat.old") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let old = dir.join(format!("claudechat.old-{stamp}.exe"));
             std::fs::rename(&dst, &old).context("moving the old claudechat.exe aside")?;
         }
         std::fs::copy(&src, &dst)?;
