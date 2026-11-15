@@ -29,7 +29,7 @@ use tokio::sync::{Mutex, mpsc};
 use crate::ipc::{self, Msg};
 use crate::mcp::HUB;
 use crate::paths;
-use crate::router::{hub_switch, parse_verdict, yes_no};
+use crate::router::{MenuRoute, hub_switch, parse_verdict, yes_no};
 use crate::stt::Stt;
 
 /// Rooms are keyed by session name; the hub's room is titled this instead of "Claude · <name>".
@@ -937,24 +937,34 @@ async fn watch(state: &Arc<State>, session: &str, pid: u32, room: OwnedRoomId) {
     });
 }
 
-/// A phone message made only of menu keys ("2", "dos", "ab ab enter", "esc"): Some(answer) if it
-/// went to a menu or was held back, None if it is an ordinary message for Claude.
+/// A phone message (text or transcribed voice) while a menu may be open: Some(answer) if it went
+/// to the menu or was held back, None if it is an ordinary message for Claude (see menu_route).
 async fn menu_input(state: &State, session: &str, body: &str) -> Option<String> {
-    let input = crate::launch::parse_input(body)?;
+    let input = crate::launch::parse_input(body);
     let recent = state.menus.lock().await.get(session).is_some_and(|t| t.elapsed() < MENU_GRACE);
-    let held = || format!("No hay un menú abierto en {session}, así que no le pasé «{body}» a Claude. Si era para Claude, escríbelo con más palabras.");
+    if input.is_none() && !recent {
+        return None; // ordinary message, no menu lately: no screen read
+    }
     let _turn = state.menu_turn.lock().await;
     let pid = match session_pid(state, session).await {
         Ok(p) => p,
         Err(t) => return recent.then_some(t),
     };
-    if !matches!(crate::launch::open_menu(pid).await, Ok((Some(_), _))) {
-        return recent.then(held);
+    let open = matches!(crate::launch::open_menu(pid).await, Ok((Some(_), _)));
+    match crate::router::menu_route(input.is_some(), recent, open) {
+        MenuRoute::Deliver => None,
+        MenuRoute::HoldClosed => Some(format!("No hay un menú abierto en {session}, así que no le pasé «{body}» a Claude. Si era para Claude, escríbelo con más palabras.")),
+        MenuRoute::HoldUnclear => Some(format!(
+            "El menú de {session} sigue abierto y no entendí «{body}» como respuesta, así que no se lo pasé a Claude (no lo leería hasta cerrar el menú). {}",
+            crate::launch::MENU_HELP
+        )),
+        MenuRoute::Press => {
+            state.touch_menu(session).await;
+            let r = crate::launch::act(pid, input?).await.unwrap_or_else(|e| format!("No pude presionar las teclas en {session}: {e:#}"));
+            state.touch_menu(session).await;
+            Some(r)
+        }
     }
-    state.touch_menu(session).await;
-    let r = crate::launch::act(pid, input).await.unwrap_or_else(|e| format!("No pude presionar las teclas en {session}: {e:#}"));
-    state.touch_menu(session).await;
-    Some(r)
 }
 
 // A phone message for the headless hub, with voice and files turned into text lines.

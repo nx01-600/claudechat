@@ -31,9 +31,45 @@ pub fn hub_switch(w: &str) -> Option<bool> {
     }
 }
 
+/// What to do with a session's text or voice message, given whether it parses as a menu answer,
+/// whether a menu was shown there lately (MENU_GRACE) and whether one is on screen now.
+#[derive(Debug, PartialEq)]
+pub enum MenuRoute {
+    /// Press it in the menu.
+    Press,
+    /// A menu answer, but the menu is gone: drop it with a notice.
+    HoldClosed,
+    /// The menu is open and this is not an answer: Claude could not read it until the menu
+    /// closes (it would arrive later as if just sent), so drop it with a notice.
+    HoldUnclear,
+    /// An ordinary message for Claude.
+    Deliver,
+}
+
+pub fn menu_route(answer: bool, recent: bool, open: bool) -> MenuRoute {
+    match (answer, recent, open) {
+        (true, _, true) => MenuRoute::Press,
+        (true, true, false) => MenuRoute::HoldClosed,
+        (false, true, true) => MenuRoute::HoldUnclear,
+        _ => MenuRoute::Deliver,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_routes() {
+        use MenuRoute::*;
+        assert_eq!(menu_route(true, false, true), Press); // menu opened at the PC
+        assert_eq!(menu_route(true, true, true), Press);
+        assert_eq!(menu_route(true, true, false), HoldClosed); // "enter" after the menu closed
+        assert_eq!(menu_route(false, true, true), HoldUnclear); // "entrar" with the menu open
+        assert_eq!(menu_route(false, true, false), Deliver);
+        assert_eq!(menu_route(true, false, false), Deliver); // "ok" long after any menu
+        assert_eq!(menu_route(false, false, true), Deliver);
+    }
 
     #[test]
     fn switch_words() {

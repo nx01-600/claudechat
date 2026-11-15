@@ -160,8 +160,9 @@ pub enum Input {
 /// A phone message that only drives a menu, or None (then it is an ordinary message).
 pub fn parse_input(text: &str) -> Option<Input> {
     let ws: Vec<String> = words(text).into_iter().filter(|w| !["la", "el", "opcion", "opción", "numero", "número", "option"].contains(&w.as_str())).collect();
-    if let [w] = ws.as_slice() {
-        if let Some(n) = number(w) {
+    // "2", or "dos, enter" (picking already ends with Enter).
+    if let Some((w, rest)) = ws.split_first() {
+        if let Some(n) = number(w).filter(|_| rest.iter().all(|r| named_key(r) == Some(ENTER))) {
             return Some(Input::Pick(n));
         }
     }
@@ -731,6 +732,9 @@ mod tests {
         assert_eq!(parse_input("2"), Some(Input::Pick(2)));
         assert_eq!(parse_input("Dos."), Some(Input::Pick(2)));
         assert_eq!(parse_input("la opción tres"), Some(Input::Pick(3)));
+        assert_eq!(parse_input("Dos, enter."), Some(Input::Pick(2)));
+        assert_eq!(parse_input("2 enter"), Some(Input::Pick(2)));
+        assert_eq!(parse_input("2 ab"), Some(Input::Keys("2 ab".into())));
         assert_eq!(parse_input("Ab, ab, Enter."), Some(Input::Keys("ab ab enter".into())));
         assert_eq!(parse_input("ok"), Some(Input::Keys("ok".into())));
         assert_eq!(parse_input("dos cosas"), None);
