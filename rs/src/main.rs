@@ -3,11 +3,14 @@
 
 mod daemon;
 mod drive;
+mod hub;
 mod ipc;
+mod launch;
 mod mcp;
 mod paths;
 mod router;
 mod setup;
+mod stt;
 
 use std::io::Read;
 use std::time::Duration;
@@ -16,6 +19,8 @@ const HELP: &str = "claudechat - Claude Code sessions in your phone (Matrix / El
 
   claudechat on       install and add the channel to every `claude` (PowerShell)
   claudechat off      undo `on` and stop the daemon
+  claudechat hub on|off  turn Claude Chat (the background session the phone talks to) on or off
+                      (same as the claudechat-tray icon)
   claudechat status   is the daemon running, which sessions are online
   claudechat install  copy this build to ~/.claudechat/bin and refresh its configs
   claudechat restart  stop the daemon; open sessions start the new build within seconds
@@ -23,6 +28,10 @@ const HELP: &str = "claudechat - Claude Code sessions in your phone (Matrix / El
 Used internally:
   claudechat daemon   the Matrix bridge, alive while sessions are open (run through `wallenv run --`)
   claudechat mcp      the channel server Claude Code starts in each session
+  claudechat start    run claude (-c / -r id) with the channels; the phone accepts the notice
+  claudechat type     type text + Enter into a session's terminal (phone messages starting with /)
+  claudechat keys     press keys in a session's terminal (`keys <pid> down down enter`, menus)
+  claudechat screen   print the visible text of a session's terminal (`screen <pid>`)
   claudechat hook     Notification hook: forwards \"Claude is waiting\" to the phone";
 
 #[tokio::main(flavor = "current_thread")]
@@ -58,6 +67,27 @@ async fn main() -> anyhow::Result<()> {
         "restart" => {
             let _ = ipc::oneshot(&ipc::Msg::Quit, false).await;
             println!("daemon stopped; open sessions restart it within seconds");
+            Ok(())
+        }
+        "start" => launch::start(std::env::args().skip(2).collect()).await,
+        "hub" => setup::hub(std::env::args().nth(2).as_deref()),
+        "type" => {
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat type <pid> <text>"))?;
+            launch::type_into(pid, &std::env::args().nth(3).unwrap_or_default())
+        }
+        "keys" | "screen" => {
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat {cmd} <pid>"))?;
+            if cmd == "keys" {
+                return launch::keys_into(pid, &std::env::args().skip(3).collect::<Vec<_>>().join(" "));
+            }
+            let s = launch::read_screen(pid)?;
+            print!("{s}");
+            Ok(())
+        }
+        "transcribe" => {
+            let file = std::env::args().nth(2).unwrap_or_default();
+            let t = std::time::Instant::now();
+            println!("{}\n({} ms)", stt::Stt::new().transcribe(file.as_ref())?, t.elapsed().as_millis());
             Ok(())
         }
         "on" => setup::on().await,

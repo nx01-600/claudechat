@@ -1,56 +1,63 @@
 # claudechat
 
-Your Claude Code sessions in your phone, through Matrix (Element X). Like Remote Control, but in a
-chat app you own, for every session at once.
+Your Claude Code on your phone, through Matrix (Element X). Like Remote Control, but in a chat app
+you own: one general chat for Claude Code as a whole, plus one chat per session.
 
 ## What you get on the phone
 
-- **Claude · General**: every session posts here as `[name] message`. This is the chat that rings.
-  - One session open: whatever you write goes to it.
-  - Several open: start with `name: ...`, quote-reply a session's message, or just write and pick
-    from the "¿A cuál sesión?" question (number or name). The choice sticks for 10 minutes.
-  - `sesiones` lists open sessions; `usar <name>` picks one.
-- **Claude · <folder>**: one room per session, only that session (silent by default). Write there
-  to talk to that session directly.
-- Permission prompts arrive in both; answer `y <code>` / `n <code>`, or reply `si` / `no` to the
-  prompt in General.
-- Files: Claude uploads them to Google Drive (`Claude/Archivos compartidos`) and sends the link, so
-  they open later even with the PC off. Files you send from the phone are saved locally for Claude.
-- "Claude is waiting for you" notices come through a Notification hook.
+- **Claude Chat**: a small background Claude Code (Sonnet, no plugins, no window) for quick
+  questions, the state of Claude Code, and opening or closing sessions: "abre una sesión nueva en
+  `C:\...\proyecto`", "continúa la última en okun", "cierra okun", "¿qué sesiones hay?". It finds
+  folders from your memories when you only name the project, and asks before creating a folder.
+  Turn it on or off from the claudechat icon in the Windows notification area.
+- When it opens a session, a new Warp tab starts `claude --dangerously-skip-permissions` (`-c` /
+  `-r <id>` if asked). Claude Code's startup questions (trust a new folder, development channels)
+  arrive in Claude Chat as one question: answer `si` and claudechat presses Enter for you.
+- **Claude · <folder>**: one room per session. Everything that session says, its permission prompts
+  (`y <code>` / `n <code>`) and its "waiting for you" notices go there and nowhere else.
+- Sessions opened from the phone work in away mode: they answer only on the phone and write nothing
+  in the terminal. Tell any other session "no tengo acceso al computador" to switch it.
+- Voice messages are transcribed on the PC (Whisper large-v3-turbo on the GPU, claudeTalk's model)
+  and reach Claude as text; the audio is deleted after 10 minutes unless you ask to keep it.
+- Files: small ones arrive inside the chat, big ones as a Google Drive link. Files you send are
+  saved in the session's folder.
 
 ## How it works
 
-One Rust binary, `claudechat.exe`:
+Two Rust binaries in `~/.claudechat/bin`:
 
-| Part | What it does | Cost |
-|---|---|---|
-| `daemon` | Matrix bridge: one login, one end-to-end encrypted device, rooms, routing. Started by the first session, exits 60 s after the last one closes | ~20-40 MB, idle CPU ~0 |
-| `mcp` | Channel server Claude Code starts in each session; talks to the daemon over a named pipe and starts it if needed | ~2 MB private |
-| `hook` | Forwards idle notifications to the daemon, exits at once | - |
+| Part | What it does |
+|---|---|
+| `claudechat daemon` | Matrix bridge: one login, one end-to-end encrypted device, rooms, routing, Whisper, and the Claude Chat process (`claude -p`, stream-json). Runs while the tray or sessions are open, or Claude Chat is on |
+| `claudechat mcp` | Channel server Claude Code starts in each session; talks to the daemon over a named pipe |
+| `claudechat start` | What a Warp tab opened from the phone runs: `claude` with the channels, relaying the startup questions |
+| `claudechat hook` | Forwards idle notifications to the daemon |
+| `claudechat-tray` | Notification-area icon: Claude Chat on/off; starts with Windows and keeps the daemon up, so `activate` works from the phone |
 
-`claudechat on` installs a `claude` function in the PowerShell profile that adds
-`--mcp-config ~/.claudechat/mcp.json --settings ~/.claudechat/settings.json
---dangerously-load-development-channels server:claudechat server:claudeconnect` to interactive
-sessions (Claude Code shows its development-channels notice once per launch). `claude -p`,
-`claude mcp ...` and similar pass through untouched, so scripts never register as sessions.
+`claudechat on` installs a `claude` function in the PowerShell profile that adds the claudechat and
+claudeconnect channels to interactive sessions. `claude -p`, `claude mcp ...` and similar pass
+through untouched.
 
 ## Setup
 
 1. Element X on the phone; your account and a bot account on matrix.org.
 2. wallenv globals: `MATRIX_BOT_USER`, `MATRIX_BOT_PASSWORD`, `MATRIX_OWNER` (`@you:matrix.org`).
-   Optional: `MATRIX_HOMESERVER_URL`, `MATRIX_BOT_RECOVERY_KEY` (if the bot account already has
-   cross-signing set up, so its device shows as verified).
+   Optional: `MATRIX_HOMESERVER_URL`, `MATRIX_BOT_RECOVERY_KEY`.
 3. rclone remote `gdrive` (`rclone config create gdrive drive scope=drive.file`).
-4. `cd rs && cargo build --release && target/release/claudechat on`
-5. Accept the room invites in Element X.
+4. Warp, ffmpeg on PATH, and claudeTalk's Whisper model in `%LOCALAPPDATA%\claudeTalk\models`
+   (or set `CLAUDECHAT_WHISPER_MODEL`).
+5. `cd rs && build.cmd cargo build --release && C:\ccb\release\claudechat.exe on` (whisper.cpp needs
+   MSVC, CMake, Ninja, LLVM and the Vulkan SDK; `build.cmd` sets them up).
+6. Accept the room invites in Element X.
 
-`claudechat off` removes the profile function and stops the daemon. Nothing runs at Windows login.
-`claudechat status` shows the daemon and open sessions. Logs: `~/.claudechat/daemon.log`.
+`claudechat off` removes the profile function, the tray and stops the daemon.
+`claudechat hub on|off` is the tray switch from a terminal; writing `activate` or `deactivate` in the
+Claude Chat room does the same from the phone. `claudechat status` lists sessions.
+Logs: `~/.claudechat/daemon.log`.
 
 ## Tests
 
-`cd rs && cargo test --release` (routing rules, IPC, Drive naming, profile editing, and an
-end-to-end shim test against a fake daemon).
+`cd rs && build.cmd cargo test --release`.
 
 ## Credits
 

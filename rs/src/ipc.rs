@@ -10,11 +10,34 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
     // shim -> daemon
-    Hello { name: String, dir: String },
+    /// `hub`: the Claude Chat session. `pid`: its claude process (so the phone can close it).
+    Hello {
+        name: String,
+        dir: String,
+        #[serde(default)]
+        hub: bool,
+        #[serde(default)]
+        pid: u32,
+    },
     Reply { text: String },
     /// A small file to post inside the chat (images show as photos).
     File { path: String, caption: String },
     Perm { id: String, tool: String, desc: String, preview: String },
+    // `claudechat start` -> daemon: a starting session shows a question ("trust" or "channels").
+    Launch {
+        name: String,
+        dir: String,
+        #[serde(default)]
+        prompt: String,
+    },
+    // hub shim -> daemon, answered with Info
+    Close { name: String },
+    /// Type a command into a session's terminal (answered with Info).
+    Type { name: String, text: String },
+    /// The end of a session's terminal, or its open menu (answered with Info).
+    Screen { name: String },
+    /// Press keys ("down down enter", "2", "esc") in a session's terminal (answered with Info).
+    Keys { name: String, keys: String },
     // hook -> daemon
     Hook { dir: String, text: String },
     // anyone -> daemon
@@ -71,7 +94,8 @@ mod tests {
     #[test]
     fn roundtrip() {
         let msgs = [
-            Msg::Hello { name: "okun".into(), dir: r"C:\x\okun".into() },
+            Msg::Hello { name: "okun".into(), dir: r"C:\x\okun".into(), hub: false, pid: 7 },
+            Msg::Launch { name: "okun".into(), dir: "x".into(), prompt: "trust".into() },
             Msg::Verdict { id: "abcde".into(), allow: false },
             Msg::Push { content: "hola".into(), meta: Map::new() },
             Msg::Quit,

@@ -13,6 +13,7 @@ use crate::paths;
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "claudechat";
+const TRAY_VALUE: &str = "claudechat-tray";
 const BEGIN: &str = "# >>> claudechat >>>";
 const END: &str = "# <<< claudechat <<<";
 
@@ -154,9 +155,22 @@ pub fn install() -> anyhow::Result<()> {
             std::fs::rename(&dst, &old).context("moving the old claudechat.exe aside")?;
         }
         std::fs::copy(&src, &dst)?;
+        let tray_src = src.with_file_name("claudechat-tray.exe");
+        if tray_src.is_file() {
+            // A running tray locks its exe: move it aside like the main one.
+            let t = tray_exe();
+            if t.exists() {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                std::fs::rename(&t, t.with_file_name(format!("claudechat.old-tray-{stamp}.exe")))?;
+            }
+            std::fs::copy(&tray_src, &t)?;
+        }
     }
     write_configs(&dst)?;
     println!("[ok] installed {}", dst.display());
+    if let Err(e) = tray_setup() {
+        println!("[warn] claudechat-tray: {e:#}");
+    }
     ensure_on_path(dst.parent().unwrap())?;
     Ok(())
 }
@@ -169,6 +183,46 @@ fn ensure_on_path(dir: &Path) -> anyhow::Result<()> {
     );
     if powershell(&script)? == "added" {
         println!("[ok] added {d} to your PATH (open a new terminal)");
+    }
+    Ok(())
+}
+
+fn tray_exe() -> std::path::PathBuf {
+    paths::bin().with_file_name("claudechat-tray.exe")
+}
+
+/// The tray icon: starts with Windows, and "Claude Chat" shortcuts on the desktop and in the
+/// Start menu open it.
+fn tray_setup() -> anyhow::Result<()> {
+    let t = tray_exe();
+    let e = t.display();
+    let script = format!(
+        "$w=New-Object -ComObject WScript.Shell; foreach($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))){{ $s=$w.CreateShortcut((Join-Path $d 'Claude Chat.lnk')); $s.TargetPath='{e}'; $s.Description='Claude Chat (claudechat) en la bandeja'; $s.Save() }}"
+    );
+    powershell(&script)?;
+    let run = format!("\"{e}\"");
+    Command::new("reg").args(["add", RUN_KEY, "/v", TRAY_VALUE, "/t", "REG_SZ", "/d", &run, "/f"]).output()?;
+    // Start it now if it is not running (it allows one copy).
+    Command::new(&t).spawn()?;
+    println!("[ok] claudechat-tray: icon in the notification area, starts with Windows, shortcut Claude Chat");
+    Ok(())
+}
+
+/// `claudechat hub on|off`: the same switch as the tray icon.
+pub fn hub(arg: Option<&str>) -> anyhow::Result<()> {
+    match arg {
+        Some("on") => {
+            crate::hub::set_on(true)?;
+            if crate::ipc::connect().is_err() {
+                spawn_daemon()?;
+            }
+            println!("Claude Chat is on (it starts within seconds).");
+        }
+        Some("off") => {
+            crate::hub::set_on(false)?;
+            println!("Claude Chat is off.");
+        }
+        _ => println!("Claude Chat is {}. Use: claudechat hub on|off", if crate::hub::is_on() { "on" } else { "off" }),
     }
     Ok(())
 }
@@ -187,6 +241,8 @@ pub async fn off() -> anyhow::Result<()> {
     std::fs::create_dir_all(paths::home())?;
     std::fs::write(paths::off_file(), "")?;
     let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]).output();
+    let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", TRAY_VALUE, "/f"]).output();
+    let _ = Command::new("taskkill").args(["/IM", "claudechat-tray.exe", "/F"]).output();
     write_profiles(None)?;
     let _ = crate::ipc::oneshot(&crate::ipc::Msg::Quit, false).await;
     println!("claudechat is OFF. New `claude` sessions start without it.");

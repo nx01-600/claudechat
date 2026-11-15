@@ -1,6 +1,7 @@
 //! The always-on part: one Matrix login (one device, end-to-end encrypted) shared by every
-//! Claude Code session. Shims connect over a named pipe; the daemon keeps a General room plus
-//! one room per session name and routes messages between them.
+//! Claude Code session. Shims connect over a named pipe. The daemon keeps the "Claude Chat" room,
+//! which belongs to the hub session (general questions, opening and closing sessions), plus one
+//! room per session. Each session talks only in its own room.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -16,12 +17,8 @@ use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::Room;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
 use matrix_sdk::ruma::events::InitialStateEvent;
-use matrix_sdk::ruma::events::reaction::ReactionEventContent;
-use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::events::room::message::{
-    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
-};
+use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent};
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, UserId};
 use matrix_sdk::{Client, RoomMemberships};
 use serde_json::{Map, Value, json};
@@ -30,10 +27,17 @@ use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::ipc::{self, Msg};
+use crate::mcp::HUB;
 use crate::paths;
-use crate::router::{Action, Router, Target, parse_verdict};
+use crate::router::{hub_switch, parse_verdict, yes_no};
+use crate::stt::Stt;
 
-const GENERAL: &str = "General";
+/// Rooms are keyed by session name; the hub's room is titled this instead of "Claude · <name>".
+const HUB_TITLE: &str = "Claude Chat";
+/// Key the hub room had before it was renamed.
+const OLD_GENERAL: &str = "General";
+/// A voice message is kept this long (in case the owner asks to save it), then deleted.
+const AUDIO_KEEP: Duration = Duration::from_secs(10 * 60);
 const OFFLINE_GRACE: Duration = Duration::from_secs(30);
 /// The daemon only lives while Claude Code sessions are open: it exits after this long with none
 /// (longer than OFFLINE_GRACE, so the last "desconectada" notice still goes out).
@@ -42,10 +46,10 @@ const CHUNK: usize = 30_000;
 
 struct Sess {
     id: u64,
-    /// Short number shown on the phone ("2: hola" reaches it). Kept while the session is open.
-    num: u32,
     name: String,
     dir: String,
+    /// The claude process, so the hub can close the session (0 = unknown).
+    pid: u32,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -53,16 +57,17 @@ struct State {
     client: Client,
     owner: OwnedUserId,
     me: OwnedUserId,
-    general: OwnedRoomId,
+    hub_room: OwnedRoomId,
     rooms: Mutex<HashMap<String, OwnedRoomId>>,
     sessions: Mutex<Vec<Sess>>,
-    router: Mutex<Router>,
     /// permission request id -> session name
     perms: Mutex<HashMap<String, String>>,
     /// names that went offline less than OFFLINE_GRACE ago (no notice yet)
     leaving: Mutex<HashSet<String>>,
-    /// last number each session name had, so a restarted session gets its number back
-    last_num: Mutex<HashMap<String, u32>>,
+    /// Sessions being started by `claudechat start`: dir -> (name, question on screen or "", link)
+    launches: Mutex<HashMap<String, (String, String, mpsc::UnboundedSender<Msg>)>>,
+    stt: Stt,
+    hub: crate::hub::Hub,
     next_id: AtomicU64,
 }
 
@@ -123,31 +128,93 @@ async fn login() -> anyhow::Result<Client> {
     Ok(client)
 }
 
+/// An open Claude Code session, as the hub sees it.
+struct Open {
+    name: String,
+    dir: String,
+    pid: u32,
+    /// Linked to the phone (has its own chat).
+    phone: bool,
+}
+
+/// (pid, folder) of the interactive sessions in ~/.claude/sessions/<pid>.json (Claude Code's own
+/// list of running sessions).
+fn claude_sessions() -> Vec<(u32, String)> {
+    let dir = dirs::home_dir().unwrap_or_default().join(".claude").join("sessions");
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+        // Terminal sessions only: headless ones (claude-mem observers, the hub) are "sdk-cli".
+        if v["kind"].as_str().is_some_and(|k| k != "interactive") || v["entrypoint"].as_str().is_some_and(|e| e != "cli") {
+            continue;
+        }
+        if let (Some(pid), Some(cwd)) = (v["pid"].as_u64(), v["cwd"].as_str()) {
+            if alive(pid as u32) {
+                out.push((pid as u32, cwd.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// A crashed session can leave its file behind.
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(h);
+        ok
+    }
+}
+
+/// The tray holds this named mutex while it runs.
+fn tray_alive() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name: Vec<u16> = "Local\\claudechat-tray\0".encode_utf16().collect();
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+fn title(key: &str) -> String {
+    if key == HUB { HUB_TITLE.to_string() } else { format!("Claude · {key}") }
+}
+
 impl State {
     async fn save_rooms(&self) {
         let rooms = self.rooms.lock().await.clone();
         let _ = std::fs::write(rooms_file(), serde_json::to_string_pretty(&rooms).unwrap_or_default());
     }
 
-    /// The room for `key` ("General" or a session name): reuse, find by name, or create.
+    /// The room for a session name (HUB = Claude Chat): reuse, find by title, or create.
     async fn ensure_room(client: &Client, owner: &UserId, rooms: &mut HashMap<String, OwnedRoomId>, key: &str) -> anyhow::Result<OwnedRoomId> {
-        let title = format!("Claude · {key}");
+        let title = title(key);
         let mut room = rooms.get(key).and_then(|id| client.get_room(id)).filter(|r| r.state() == matrix_sdk::RoomState::Joined);
         if room.is_none() {
-            for r in client.joined_rooms() {
-                if r.name().as_deref() == Some(title.as_str()) {
-                    room = Some(r);
-                    break;
-                }
-            }
+            room = client.joined_rooms().into_iter().find(|r| r.name().as_deref() == Some(title.as_str()));
         }
         let room = match room {
             Some(r) => r,
             None => {
                 let mut req = CreateRoom::new();
                 req.name = Some(title.clone());
-                req.topic = Some(if key == GENERAL {
-                    "Avisos de todas las sesiones de Claude Code. Escribe aquí y elige a cuál va.".into()
+                req.topic = Some(if key == HUB {
+                    "Claude Code en general: preguntas rápidas, abrir y cerrar sesiones.".into()
                 } else {
                     format!("Sesión de Claude Code en la carpeta {key}")
                 });
@@ -189,40 +256,15 @@ impl State {
         last
     }
 
-    async fn react(&self, room_id: &OwnedRoomId, event_id: OwnedEventId, key: &str) {
-        if let Some(room) = self.client.get_room(room_id) {
-            let _ = room.send(ReactionEventContent::new(Annotation::new(event_id, key.to_string()))).await;
-        }
+    async fn hub_notice(&self, text: &str) {
+        self.post(&self.hub_room, text, true).await;
     }
 
-    async fn general_notice(&self, text: &str) {
-        self.post(&self.general, text, true).await;
-    }
-
-    async fn online(&self) -> Vec<(u32, String)> {
-        let mut v: Vec<(u32, String)> = self.sessions.lock().await.iter().map(|s| (s.num, s.name.clone())).collect();
-        v.sort();
-        v
-    }
-
-    /// "2 mayordomo", or just the name if it is not online.
-    async fn label(&self, name: &str) -> String {
-        let num = self.sessions.lock().await.iter().find(|s| s.name == name).map(|s| s.num);
-        let num = num.or_else(|| self.last_num.try_lock().ok().and_then(|m| m.get(name).copied()));
-        match num {
-            Some(n) => format!("{n} {name}"),
-            None => name.to_string(),
-        }
-    }
-
-    async fn deliver(&self, session: &str, texts: Vec<String>, meta: Map<String, Value>) -> bool {
+    async fn deliver(&self, session: &str, content: String, mut meta: Map<String, Value>) -> bool {
         let sessions = self.sessions.lock().await;
         let Some(s) = sessions.iter().find(|s| s.name == session) else { return false };
-        for content in texts {
-            let mut meta = meta.clone();
-            meta.insert("session".into(), json!(session));
-            let _ = s.tx.send(Msg::Push { content, meta });
-        }
+        meta.insert("session".into(), json!(session));
+        let _ = s.tx.send(Msg::Push { content, meta });
         true
     }
 
@@ -234,40 +276,108 @@ impl State {
         match sessions.iter().find(|s| s.name == session) {
             Some(s) => {
                 let _ = s.tx.send(Msg::Verdict { id: request_id.into(), allow });
-                format!("[{session}] {} ({request_id}).", if allow { "Permitido" } else { "Denegado" })
+                format!("{} ({request_id}).", if allow { "Permitido" } else { "Denegado" })
             }
             None => format!("La sesión {session} ya no está conectada."),
         }
     }
 
-    /// A small file from a session, posted inside General with a "[2 portero]" caption.
+    /// A small file from a session, posted inside its own room.
     async fn send_file(&self, name: &str, path: &str, caption: &str) -> anyhow::Result<()> {
         use matrix_sdk::attachment::AttachmentConfig;
         use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
         let data = tokio::fs::read(path).await?;
         let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
         let mime = mime_for(&file);
-        let label = self.label(name).await;
-        let text = if caption.is_empty() { format!("[{label}] {file}") } else { format!("[{label}] {caption}") };
-        let room = self.client.get_room(&self.general).context("General room missing")?;
-        let config = AttachmentConfig::new().caption(Some(TextMessageEventContent::plain(text)));
-        let r = room.send_attachment(file.clone(), &mime, data, config).await?;
-        self.router.lock().await.remember(r.event_id.to_string(), Target::Session(name.to_string()));
-        if let Ok(own) = self.room_for(name).await {
-            self.post(&own, &format!("Archivo enviado en General: {file}"), true).await;
+        let room = self.client.get_room(&self.room_for(name).await?).context("room missing")?;
+        let mut config = AttachmentConfig::new();
+        if !caption.is_empty() {
+            config = config.caption(Some(TextMessageEventContent::plain(caption)));
         }
+        room.send_attachment(file, &mime, data, config).await?;
         Ok(())
     }
 
-    /// Output from a session: full text in its room (silent), "[name] text" in General (rings).
-    async fn from_session(&self, name: &str, text: &str, target: Target) {
+    /// Output from a session, in its own room (a normal message, so the phone rings).
+    async fn from_session(&self, name: &str, text: &str) {
         if let Ok(room) = self.room_for(name).await {
-            self.post(&room, text, true).await;
+            self.post(&room, text, false).await;
         }
-        let label = self.label(name).await;
-        if let Some(id) = self.post(&self.general, &format!("[{label}] {text}"), false).await {
-            self.router.lock().await.remember(id.to_string(), target);
+    }
+
+    /// "si"/"no" in Claude Chat for starting sessions with a question on screen. False if none.
+    async fn answer_launches(&self, allow: bool) -> bool {
+        let mut names = vec![];
+        for (name, prompt, tx) in self.launches.lock().await.values_mut() {
+            if !prompt.is_empty() {
+                prompt.clear();
+                let _ = tx.send(Msg::Verdict { id: String::new(), allow });
+                names.push(name.clone());
+            }
         }
+        if names.is_empty() {
+            return false;
+        }
+        let t = if allow { format!("Hecho ({}).", names.join(", ")) } else { format!("Cancelado: {}.", names.join(", ")) };
+        self.hub_notice(&t).await;
+        true
+    }
+
+    /// Every open Claude Code session except the hub: the ones linked to the phone, plus the ones
+    /// Claude Code lists in ~/.claude/sessions (also started without claudechat). The pid comes
+    /// from the shim, or from that list by folder (sessions linked by older shims have none).
+    async fn all_sessions(&self) -> Vec<Open> {
+        let disk = claude_sessions();
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let hub_dir = paths::home().join("hub").to_string_lossy().to_string();
+        let mut out: Vec<Open> = vec![];
+        for s in self.sessions.lock().await.iter().filter(|s| s.name != HUB) {
+            let pid = if s.pid != 0 { s.pid } else { disk.iter().find(|(_, d)| same(d, &s.dir)).map(|(p, _)| *p).unwrap_or(0) };
+            out.push(Open { name: s.name.clone(), dir: s.dir.clone(), pid, phone: true });
+        }
+        for (pid, dir) in disk {
+            if same(&dir, &hub_dir) || out.iter().any(|o| o.pid == pid || same(&o.dir, &dir)) {
+                continue;
+            }
+            out.push(Open { name: crate::mcp::session_name(std::path::Path::new(&dir)), dir, pid, phone: false });
+        }
+        out
+    }
+
+    /// Close a session by name or name prefix: kill its claude process (its Warp tab closes too).
+    async fn close(&self, key: &str) -> String {
+        let key = key.trim().to_lowercase();
+        let all = self.all_sessions().await;
+        let hits: Vec<&Open> = all.iter().filter(|s| s.name.starts_with(&key)).collect();
+        let s = match hits.as_slice() {
+            [] => return format!("No hay ninguna sesión abierta llamada {key}."),
+            [one] => *one,
+            many => match many.iter().find(|s| s.name == key) {
+                Some(s) => *s,
+                None => return format!("{key} coincide con varias: {}.", many.iter().map(|s| format!("{} ({})", s.name, s.dir)).collect::<Vec<_>>().join(", ")),
+            },
+        };
+        if s.pid == 0 {
+            return format!("No encuentro el proceso de {} ({}).", s.name, s.dir);
+        }
+        let ok = std::process::Command::new("taskkill").args(["/PID", &s.pid.to_string(), "/T", "/F"]).output().is_ok_and(|o| o.status.success());
+        if ok { format!("Sesión {} cerrada.", s.name) } else { format!("No pude cerrar {} (pid {}).", s.name, s.pid) }
+    }
+
+    async fn status_text(&self) -> String {
+        let list: Vec<String> = self
+            .all_sessions()
+            .await
+            .iter()
+            .map(|s| format!("{} ({}){}", s.name, s.dir, if s.phone { "" } else { " [sin chat en el celular]" }))
+            .collect();
+        format!("running as {}, sessions: {}", self.me, if list.is_empty() { "none".into() } else { list.join("; ") })
+    }
+
+    /// The folder files from the phone go to: the session's own folder, else the inbox.
+    async fn session_dir(&self, session: &str) -> PathBuf {
+        let dir = self.sessions.lock().await.iter().find(|s| s.name == session).map(|s| PathBuf::from(&s.dir));
+        dir.filter(|d| d.is_dir()).unwrap_or_else(|| paths::inbox(session))
     }
 }
 
@@ -312,8 +422,8 @@ fn chunks(text: &str, max: usize) -> Vec<String> {
     out
 }
 
-/// Saves a file the owner sent from the phone; returns the local path.
-async fn save_attachment(state: &State, session: &str, msg: &MessageType) -> Option<String> {
+/// Saves a file the owner sent from the phone into `dir`; returns the local path.
+async fn save_attachment(state: &State, dir: PathBuf, msg: &MessageType) -> Option<PathBuf> {
     let (source, name) = match msg {
         MessageType::File(c) => (c.source.clone(), c.filename().to_string()),
         MessageType::Image(c) => (c.source.clone(), c.filename().to_string()),
@@ -324,9 +434,6 @@ async fn save_attachment(state: &State, session: &str, msg: &MessageType) -> Opt
     let req = MediaRequestParameters { source, format: MediaFormat::File };
     let data = state.client.media().get_media_content(&req, true).await.ok()?;
     let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-    // Files from the phone land in the session's own folder; fall back to the inbox.
-    let dir = state.sessions.lock().await.iter().find(|s| s.name == session).map(|s| PathBuf::from(&s.dir));
-    let dir = dir.filter(|d| d.is_dir()).unwrap_or_else(|| paths::inbox(session));
     std::fs::create_dir_all(&dir).ok()?;
     let mut path = dir.join(&safe);
     if path.exists() {
@@ -336,100 +443,36 @@ async fn save_attachment(state: &State, session: &str, msg: &MessageType) -> Opt
         path = dir.join(format!("{stem}-{}{ext}", now_secs()));
     }
     std::fs::write(&path, data).ok()?;
-    Some(path.to_string_lossy().to_string())
+    Some(path)
 }
 
-async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state): Ctx<Arc<State>>) {
-    if ev.sender != state.owner || ev.sender == state.me {
-        return;
-    }
-    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
-        return; // edits
-    }
-    let room_id = room.room_id().to_owned();
-    let reply_to = match &ev.content.relates_to {
-        Some(Relation::Reply(r)) => Some(r.in_reply_to.event_id.to_string()),
-        _ => None,
-    };
-    let body = ev.content.body().to_string();
-    let is_general = room_id == state.general;
-
-    // Which session does this room belong to?
-    let room_session = if is_general {
-        None
-    } else {
-        let rooms = state.rooms.lock().await;
-        rooms.iter().find(|(_, id)| **id == room_id).map(|(k, _)| k.clone())
-    };
-    if !is_general && room_session.is_none() {
-        return;
-    }
-
-    let mut meta = Map::new();
-    meta.insert("ts".into(), json!(ev.origin_server_ts.as_secs().to_string()));
-
-    if let Some(session) = room_session {
-        if let Some((id, allow)) = parse_verdict(&body) {
-            let t = state.verdict(&id, allow).await;
-            state.post(&room_id, &t, true).await;
-            return;
+/// A voice message: transcribed on this PC, the text goes to Claude instead of the file. The
+/// audio waits AUDIO_KEEP in ~/.claudechat/audio (Claude copies it out if the owner asks to keep
+/// it), then it is deleted. Returns the content to deliver.
+async fn voice(state: &State, msg: &MessageType, meta: &mut Map<String, Value>) -> Option<String> {
+    let path = save_attachment(state, paths::home().join("audio"), msg).await?;
+    let stt = state.stt.clone();
+    let p = path.clone();
+    let text = tokio::task::spawn_blocking(move || stt.transcribe(&p)).await.ok().map(|r| r.map_err(|e| format!("{e:#}")));
+    let p = path.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(AUDIO_KEEP).await;
+        let _ = std::fs::remove_file(p);
+    });
+    meta.insert("audio_path".into(), json!(path.to_string_lossy()));
+    Some(match text {
+        Some(Ok(t)) if !t.is_empty() => t,
+        Some(Ok(_)) => "(audio sin voz reconocible)".into(),
+        Some(Err(e)) => {
+            log(format!("transcription failed: {e}"));
+            meta.insert("transcription_error".into(), json!(e));
+            "(audio que no pude transcribir)".into()
         }
-        if let Some(p) = save_attachment(&state, &session, &ev.content.msgtype).await {
-            meta.insert("file_path".into(), json!(p));
-        }
-        if !state.deliver(&session, vec![body], meta).await {
-            state.post(&room_id, &format!("La sesión {session} no está abierta."), true).await;
-        }
-        return;
-    }
-
-    let online = state.online().await;
-    // "portero: ..." for a known session that is not open: say so instead of sending it elsewhere.
-    if let Some((key, _)) = body.split_once(':') {
-        let key = key.trim().to_lowercase();
-        let known = state.rooms.lock().await.contains_key(&key);
-        let is_on = online.iter().any(|(_, s)| *s == key);
-        if known && key != GENERAL.to_lowercase() && !is_on {
-            state.general_notice(&format!("La sesión {key} no está abierta. No envié el mensaje.")).await;
-            return;
-        }
-    }
-    let action = state.router.lock().await.on_general(&online, &body, reply_to.as_deref(), Instant::now());
-    match action {
-        Action::Deliver { session, texts } => {
-            if let Some(p) = save_attachment(&state, &session, &ev.content.msgtype).await {
-                meta.insert("file_path".into(), json!(p));
-            }
-            state.deliver(&session, texts, meta).await;
-            state.react(&room_id, ev.event_id.clone(), &format!("→ {session}")).await;
-        }
-        Action::Ask { options } => {
-            let list: Vec<String> = options.iter().map(|(n, s)| format!("{n}) {s}")).collect();
-            let q = format!("¿A cuál sesión? {}\nResponde con el número o el nombre.", list.join("  "));
-            if let Some(id) = state.post(&room_id, &q, true).await {
-                state.router.lock().await.remember(id.to_string(), Target::Question);
-            }
-        }
-        Action::Verdict { request_id, allow } => {
-            let t = state.verdict(&request_id, allow).await;
-            state.general_notice(&t).await;
-        }
-        Action::ListSessions => {
-            let list: Vec<String> = online.iter().map(|(n, s)| format!("{n}) {s}")).collect();
-            let t = if online.is_empty() {
-                "No hay sesiones abiertas.".to_string()
-            } else {
-                format!("Sesiones abiertas: {}\nEscribe \"número: mensaje\" o \"nombre: mensaje\" (basta el inicio del nombre).", list.join("  "))
-            };
-            state.general_notice(&t).await;
-        }
-        Action::Sticky { session } => state.general_notice(&format!("Ahora los mensajes van a {session} (10 min).")).await,
-        Action::NoSessions => state.general_notice("No hay sesiones abiertas.").await,
-        Action::Unknown { text } => state.general_notice(&format!("No entendí \"{text}\". Escribe sesiones para ver las abiertas.")).await,
-    }
+        None => "(audio que no pude transcribir)".into(),
+    })
 }
 
-/// One shim (or hook / control client) connected over the pipe.
+/// One shim, `claudechat start`, hook or control client connected over the pipe.
 async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::NamedPipeServer, quit: mpsc::UnboundedSender<()>) {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
@@ -443,72 +486,92 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
     });
 
     let mut me: Option<(u64, String)> = None;
+    let mut launch_dir: Option<String> = None;
     while let Ok(Some(line)) = lines.next_line().await {
         let Some(msg) = ipc::decode(&line) else { continue };
         match msg {
-            Msg::Hello { name, dir } => {
+            Msg::Hello { name, dir, hub, pid } => {
                 let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+                let base = if hub { HUB.to_string() } else { name };
                 let name = {
                     let mut sessions = state.sessions.lock().await;
-                    let mut n = name.clone();
+                    let mut n = base.clone();
                     let mut i = 2;
                     while sessions.iter().any(|s| s.name == n) {
-                        n = format!("{name}-{i}");
+                        n = format!("{base}-{i}");
                         i += 1;
                     }
-                    let mut last = state.last_num.lock().await;
-                    let taken = |k: u32| sessions.iter().any(|s| s.num == k);
-                    let num = match last.get(&n) {
-                        Some(&k) if !taken(k) => k,
-                        _ => (1..).find(|&k| !taken(k)).unwrap_or(1),
-                    };
-                    last.insert(n.clone(), num);
-                    sessions.push(Sess { id, num, name: n.clone(), dir, tx: tx.clone() });
+                    sessions.push(Sess { id, name: n.clone(), dir: dir.clone(), pid, tx: tx.clone() });
                     n
                 };
+                // Connected: the startup questions are over (maybe answered at the PC). Tell
+                // `claudechat start` to stop watching the screen.
+                if let Some((_, _, l)) = state.launches.lock().await.remove(&dir) {
+                    let _ = l.send(Msg::Info { text: "connected".into() });
+                }
                 let _ = tx.send(Msg::Assigned { name: name.clone() });
                 me = Some((id, name.clone()));
-                let quiet = state.leaving.lock().await.remove(&name);
-                if !quiet {
+                if !state.leaving.lock().await.remove(&name) {
                     let st = state.clone();
                     tokio::spawn(async move {
-                        let label = st.label(&name).await;
                         if let Ok(room) = st.room_for(&name).await {
-                            st.post(&room, &format!("Sesión {label} conectada."), true).await;
+                            st.post(&room, &format!("Sesión {name} conectada."), true).await;
                         }
-                        st.general_notice(&format!("Sesión {label} conectada.")).await;
                     });
                 }
             }
-            Msg::Reply { text } => {
-                if let Some((_, name)) = &me {
-                    state.from_session(name, &text, Target::Session(name.clone())).await;
+            Msg::Launch { name, dir, prompt } => {
+                let q = match prompt.as_str() {
+                    "" => None,
+                    _ => Some(format!("Abriendo {name} ({dir}). Claude Code pide confirmar el arranque: confiar en la carpeta (si es nueva) y los canales de desarrollo de claudechat. Responde si o no.")),
+                };
+                state.launches.lock().await.insert(dir.clone(), (name.clone(), prompt, tx.clone()));
+                launch_dir = Some(dir.clone());
+                if let Some(q) = q {
+                    state.hub_notice(&q).await;
                 }
             }
+            // Without Hello: the headless hub's MCP server (share_file), so it goes to Claude Chat.
+            Msg::Reply { text } => {
+                let name = me.as_ref().map_or(HUB, |(_, n)| n.as_str());
+                state.from_session(name, &text).await;
+            }
             Msg::File { path, caption } => {
-                if let Some((_, name)) = &me {
-                    if let Err(e) = state.send_file(name, &path, &caption).await {
-                        log(format!("send file failed: {e:#}"));
-                        state.from_session(name, &format!("No pude enviar el archivo {path}: {e}"), Target::Session(name.clone())).await;
-                    }
+                let name = me.as_ref().map_or(HUB, |(_, n)| n.as_str());
+                if let Err(e) = state.send_file(name, &path, &caption).await {
+                    log(format!("send file failed: {e:#}"));
+                    state.from_session(name, &format!("No pude enviar el archivo {path}: {e}")).await;
+                }
+                if me.is_none() {
+                    let _ = tx.send(Msg::Info { text: "sent".into() });
                 }
             }
             Msg::Perm { id, tool, desc, preview } => {
                 if let Some((_, name)) = &me {
                     state.perms.lock().await.insert(id.clone(), name.clone());
-                    let text = format!("Permiso pedido ({id})\n{tool}: {desc}\n{preview}\nResponde: y {id}  o  n {id}");
-                    state.from_session(name, &text, Target::Perm(id)).await;
+                    state.from_session(name, &format!("Permiso pedido ({id})\n{tool}: {desc}\n{preview}\nResponde: y {id}  o  n {id}")).await;
                 }
             }
             Msg::Hook { dir, text } => {
                 let names: Vec<String> = state.sessions.lock().await.iter().filter(|s| s.dir == dir).map(|s| s.name.clone()).collect();
                 for name in names {
-                    state.from_session(&name, &text, Target::Session(name.clone())).await;
+                    state.from_session(&name, &text).await;
                 }
             }
+            Msg::Close { name } => {
+                let _ = tx.send(Msg::Info { text: state.close(&name).await });
+            }
+            Msg::Type { name, text } => {
+                let _ = tx.send(Msg::Info { text: slash(&state, &name, &text, None).await });
+            }
+            Msg::Screen { name } => {
+                let _ = tx.send(Msg::Info { text: screen(&state, &name).await });
+            }
+            Msg::Keys { name, keys: k } => {
+                let _ = tx.send(Msg::Info { text: keys(&state, &name, &k).await });
+            }
             Msg::Status => {
-                let online = state.online().await;
-                let _ = tx.send(Msg::Info { text: format!("running as {}, sessions: {}", state.me, online.iter().map(|(n, s)| format!("{n} {s}")).collect::<Vec<_>>().join(", ")) });
+                let _ = tx.send(Msg::Info { text: state.status_text().await });
             }
             Msg::Quit => {
                 let _ = quit.send(());
@@ -517,9 +580,14 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
         }
     }
 
+    if let Some(dir) = launch_dir {
+        let mut l = state.launches.lock().await;
+        if l.get(&dir).is_some_and(|(_, _, t)| t.same_channel(&tx)) {
+            l.remove(&dir);
+        }
+    }
     if let Some((id, name)) = me {
         state.sessions.lock().await.retain(|s| s.id != id);
-        state.router.lock().await.forget_session(&name);
         state.leaving.lock().await.insert(name.clone());
         let st = state.clone();
         tokio::spawn(async move {
@@ -529,7 +597,6 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                 if let Ok(room) = st.room_for(&name).await {
                     st.post(&room, &format!("Sesión {name} desconectada."), true).await;
                 }
-                st.general_notice(&format!("Sesión {name} desconectada.")).await;
             }
         });
     }
@@ -556,18 +623,30 @@ pub async fn run() -> anyhow::Result<()> {
     let first = client.sync_once(SyncSettings::default()).await?;
 
     let mut rooms = load_rooms();
-    let general = State::ensure_room(&client, &owner, &mut rooms, GENERAL).await?;
+    // The old "Claude · General" room becomes Claude Chat (same room, renamed).
+    if let Some(id) = rooms.remove(OLD_GENERAL) {
+        if let Some(room) = client.get_room(&id) {
+            if let Err(e) = room.set_name(HUB_TITLE.into()).await {
+                log(format!("renaming General failed: {e}"));
+            }
+            let topic = "Claude Code en general: preguntas rápidas, abrir y cerrar sesiones.";
+            let _ = room.set_room_topic(topic).await;
+        }
+        rooms.entry(HUB.to_string()).or_insert(id);
+    }
+    let hub_room = State::ensure_room(&client, &owner, &mut rooms, HUB).await?;
     let state = Arc::new(State {
         client: client.clone(),
         owner,
         me,
-        general,
+        hub_room,
         rooms: Mutex::new(rooms),
         sessions: Default::default(),
-        router: Default::default(),
         perms: Default::default(),
         leaving: Default::default(),
-        last_num: Default::default(),
+        launches: Default::default(),
+        stt: Stt::new(),
+        hub: Default::default(),
         next_id: AtomicU64::new(1),
     });
     state.save_rooms().await;
@@ -588,6 +667,14 @@ pub async fn run() -> anyhow::Result<()> {
         }
     });
 
+    // Claude Chat's answers go to its room as normal messages (the phone rings).
+    let (answers_tx, mut answers_rx) = mpsc::unbounded_channel::<String>();
+    let st = state.clone();
+    tokio::spawn(async move {
+        while let Some(text) = answers_rx.recv().await {
+            st.post(&st.hub_room, &text, false).await;
+        }
+    });
     let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
     log("daemon ready");
     let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -595,7 +682,19 @@ pub async fn run() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if !state.sessions.lock().await.is_empty() {
+                // Claude Chat follows the tray switch.
+                let on = crate::hub::is_on();
+                let running = state.hub.running().await;
+                if on && !running {
+                    if let Err(e) = state.hub.start(answers_tx.clone()).await {
+                        log(format!("Claude Chat failed to start: {e:#}"));
+                    }
+                } else if !on && running {
+                    state.hub.stop().await;
+                }
+                // With the tray up the daemon stays even when off, to hear "activate" from the phone.
+                let busy = on || tray_alive() || !state.sessions.lock().await.is_empty() || !state.launches.lock().await.is_empty();
+                if busy {
                     empty_since = None;
                 } else if empty_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_EXIT {
                     log("no Claude Code sessions left, exiting");
@@ -614,7 +713,8 @@ pub async fn run() -> anyhow::Result<()> {
             }
             _ = quit_rx.recv() => {
                 log("quit requested");
-                state.general_notice("claudechat apagado.").await;
+                state.hub.stop().await;
+                state.hub_notice("claudechat apagado.").await;
                 return Ok(());
             }
         }
@@ -643,4 +743,188 @@ mod tests {
         let long = "ñ".repeat(20);
         assert!(chunks(&long, 7).iter().all(|p| p.len() <= 7));
     }
+}
+
+async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state): Ctx<Arc<State>>) {
+    if ev.sender != state.owner || ev.sender == state.me {
+        return;
+    }
+    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
+        return; // edits
+    }
+    let room_id = room.room_id().to_owned();
+    let body = ev.content.body().to_string();
+    let is_hub = room_id == state.hub_room;
+    let session = if is_hub {
+        HUB.to_string()
+    } else {
+        let rooms = state.rooms.lock().await;
+        match rooms.iter().find(|(_, id)| **id == room_id) {
+            Some((k, _)) => k.clone(),
+            None => return,
+        }
+    };
+
+    if let Some((id, allow)) = parse_verdict(&body) {
+        let t = state.verdict(&id, allow).await;
+        state.post(&room_id, &t, true).await;
+        return;
+    }
+    if is_hub {
+        if let Some(on) = hub_switch(&body) {
+            let t = match crate::hub::set_on(on) {
+                Ok(()) if on => "Claude Chat encendido, arranca en unos segundos.".to_string(),
+                Ok(()) => "Claude Chat apagado. Escribe activate para encenderlo.".to_string(),
+                Err(e) => format!("No pude cambiar el estado de Claude Chat: {e}"),
+            };
+            state.post(&room_id, &t, true).await;
+            return;
+        }
+        if let Some(allow) = yes_no(&body) {
+            if state.answer_launches(allow).await {
+                return;
+            }
+        }
+    }
+
+    // "/clear", "/compact", "/model sonnet": Claude Code commands, typed into the terminal.
+    if body.starts_with('/') && matches!(ev.content.msgtype, MessageType::Text(_)) {
+        let t = slash(&state, &session, body.trim(), Some(room_id.clone())).await;
+        state.post(&room_id, &t, true).await;
+        return;
+    }
+    if !is_hub && matches!(ev.content.msgtype, MessageType::Text(_)) {
+        if body.trim().eq_ignore_ascii_case("!pantalla") {
+            let t = screen(&state, &session).await;
+            state.post(&room_id, &t, false).await;
+            return;
+        }
+        if let Some(t) = menu_keys(&state, &session, body.trim()).await {
+            state.post(&room_id, &t, false).await;
+            return;
+        }
+    }
+
+    let mut meta = Map::new();
+    meta.insert("ts".into(), json!(ev.origin_server_ts.as_secs().to_string()));
+    if is_hub {
+        to_hub(&state, &room_id, body, &ev.content.msgtype, meta).await;
+        return;
+    }
+    let content = if matches!(ev.content.msgtype, MessageType::Audio(_)) {
+        voice(&state, &ev.content.msgtype, &mut meta).await.unwrap_or(body)
+    } else {
+        let dir = state.session_dir(&session).await;
+        if let Some(p) = save_attachment(&state, dir, &ev.content.msgtype).await {
+            meta.insert("file_path".into(), json!(p.to_string_lossy()));
+        }
+        body
+    };
+    if !state.deliver(&session, content, meta).await {
+        state.post(&room_id, &format!("La sesión {session} no está abierta. Pídele a Claude Chat que la abra."), true).await;
+    }
+}
+
+/// The claude process of an open session, or what to tell the phone.
+async fn session_pid(state: &State, session: &str) -> Result<u32, String> {
+    let all = state.all_sessions().await;
+    match all.iter().find(|s| s.name == session) {
+        None => Err(format!("La sesión {session} no está abierta.")),
+        Some(s) if s.pid == 0 => Err(format!("No encuentro el proceso de {session}.")),
+        Some(s) => Ok(s.pid),
+    }
+}
+
+/// A slash command from the phone. Sessions: typed into their terminal; if it opens a menu, the
+/// menu goes to `menu_to`. Claude Chat (headless) only knows /clear, which starts a new conversation.
+async fn slash(state: &Arc<State>, session: &str, cmd: &str, menu_to: Option<OwnedRoomId>) -> String {
+    if session == HUB {
+        if cmd == "/clear" || cmd == "/new" {
+            state.hub.stop().await; // the tick starts a fresh one within seconds
+            return "Claude Chat empieza una conversación nueva.".into();
+        }
+        return "Claude Chat solo entiende /clear. Los demás comandos funcionan en el chat de cada sesión.".into();
+    }
+    let pid = match session_pid(state, session).await {
+        Ok(p) => p,
+        Err(t) => return t,
+    };
+    let cmd2 = cmd.to_string();
+    match tokio::task::spawn_blocking(move || crate::launch::spawn_type(pid, &cmd2)).await {
+        Ok(Ok(())) => {
+            if let Some(room) = menu_to {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    if let Some(m) = crate::launch::watch_menu(pid).await {
+                        st.post(&room, &m, false).await;
+                    }
+                });
+            }
+            format!("Escrito en la terminal de {session}: {cmd}")
+        }
+        Ok(Err(e)) => format!("No pude escribir en la terminal de {session}: {e:#}"),
+        Err(e) => format!("No pude escribir en la terminal de {session}: {e}"),
+    }
+}
+
+/// The end of a session's terminal ("!pantalla" from the phone, session_screen from Claude Chat).
+async fn screen(state: &State, session: &str) -> String {
+    let pid = match session_pid(state, session).await {
+        Ok(p) => p,
+        Err(t) => return t,
+    };
+    match tokio::task::spawn_blocking(move || crate::launch::spawn_screen(pid)).await {
+        Ok(Ok(s)) => match crate::launch::menu(&s) {
+            Some(m) => format!("Menú abierto:\n{m}\n\n{}", crate::launch::MENU_HELP),
+            None => crate::launch::tail(&s, 25),
+        },
+        Ok(Err(e)) => format!("No pude leer la terminal de {session}: {e:#}"),
+        Err(e) => format!("No pude leer la terminal de {session}: {e}"),
+    }
+}
+
+/// Press keys in a session's terminal and say what it shows next.
+async fn keys(state: &State, session: &str, spec: &str) -> String {
+    match session_pid(state, session).await {
+        Ok(pid) => crate::launch::press(pid, spec.to_string()).await.unwrap_or_else(|e| format!("No pude presionar las teclas en {session}: {e:#}")),
+        Err(t) => t,
+    }
+}
+
+/// Keys from the phone ("2", "abajo enter", "esc") while a menu is open in that session: pressed.
+/// Some(answer) if they were, None if there is no menu (then it is an ordinary message).
+async fn menu_keys(state: &State, session: &str, body: &str) -> Option<String> {
+    crate::launch::parse_keys(body)?;
+    let pid = session_pid(state, session).await.ok()?;
+    let s = tokio::task::spawn_blocking(move || crate::launch::spawn_screen(pid)).await.ok()?.ok()?;
+    crate::launch::menu(&s)?;
+    Some(keys(state, session, body).await)
+}
+
+/// A phone message for the headless hub, with voice and files turned into text lines.
+async fn to_hub(state: &State, room_id: &OwnedRoomId, body: String, msg: &MessageType, mut meta: Map<String, Value>) {
+    if !crate::hub::is_on() {
+        state.post(room_id, "Claude Chat está apagado. Escribe activate para encenderlo.", true).await;
+        return;
+    }
+    let text = if matches!(msg, MessageType::Audio(_)) {
+        let t = voice(state, msg, &mut meta).await.unwrap_or(body);
+        match meta.get("audio_path").and_then(|v| v.as_str()) {
+            Some(p) => format!("{t}\n[audio: {p}]"),
+            None => t,
+        }
+    } else {
+        match save_attachment(state, crate::hub::dir().join("archivos"), msg).await {
+            Some(p) => format!("{body}\n[archivo: {}]", p.display()),
+            None => body,
+        }
+    };
+    for _ in 0..2 {
+        if state.hub.send(&text).await.is_ok() {
+            return;
+        }
+        // Not running yet (or it died): the tick restarts it within seconds.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    }
+    state.post(room_id, "Claude Chat no responde. Revisa el ícono de claudechat en el PC.", true).await;
 }

@@ -3,7 +3,12 @@ name = "claudechat"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "claudechat-tray"
+path = "src/bin/tray.rs"
+
 [dependencies]
+tray-icon = "0.21"
 anyhow = "1.0.104"
 dirs = "7.0.0"
 libsqlite3-sys = { version = "0.38", features = ["bundled"] }
@@ -13,6 +18,11 @@ rand = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
+# Voice messages: whisper.cpp on the GPU through Vulkan (same engine as claudeTalk). Building it
+# needs MSVC, CMake, Ninja, LLVM and the Vulkan SDK: use build.cmd.
+whisper-rs = { version = "0.16", features = ["vulkan"] }
+whisper-rs-sys = "0.15"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 strip = true
