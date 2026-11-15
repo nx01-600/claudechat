@@ -215,10 +215,10 @@ fn tools() -> Value {
             },
             {
                 "name": "session_keys",
-                "description": "Press keys in an open session's terminal, to drive a menu. Returns what the terminal shows next (the menu, or its end once the menu closed). In Claude Code menus a number picks that option directly.",
+                "description": "Press keys in an open session's terminal, to drive a menu. Returns what the terminal shows next (the menu, or its end once the menu closed). A lone number picks that option as numbered by session_screen (claudechat moves the cursor there and presses Enter).",
                 "inputSchema": {"type": "object", "properties": {
                     "name": {"type": "string", "description": "Session name, as in list_sessions."},
-                    "keys": {"type": "string", "description": "Space-separated: up, down, left, right, enter, esc, tab, space, backspace, or numbers. E.g. \"down down enter\", \"2\", \"esc\"."}
+                    "keys": {"type": "string", "description": "Space-separated: up, down, left, right, enter, esc, tab, space, backspace; or one number to pick that option. E.g. \"down down enter\", \"2\", \"esc\"."}
                 }, "required": ["name", "keys"]}
             }
         ]);
@@ -301,13 +301,9 @@ async fn call(link: &Link, name: &str, args: &Value) -> anyhow::Result<String> {
             anyhow::ensure!(pid != 0, "cannot find this session's claude process");
             // Typed now; Claude Code runs it once the current turn is over.
             tokio::task::spawn_blocking(move || crate::launch::spawn_type(pid, &text)).await??;
-            // If it opens a menu, this session is stuck in it: the phone gets the menu and answers with keys.
-            let link = link.clone();
-            tokio::spawn(async move {
-                if let Some(m) = crate::launch::watch_menu(pid).await {
-                    let _ = to_daemon(&link, &Msg::Reply { text: m }).await;
-                }
-            });
+            // If it opens a menu, this session is stuck in it: the daemon sends the menu to the
+            // phone and keeps the owner's answers out of the chat.
+            to_daemon(link, &Msg::WatchMenu).await?;
             Ok("typed into this terminal; it runs when this turn ends. If it opens a menu, claudechat sends the menu to the phone and the owner answers it there.".into())
         }
         _ => anyhow::bail!("unknown tool: {name}"),

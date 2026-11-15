@@ -32,6 +32,7 @@ Used internally:
   claudechat type     type text + Enter into a session's terminal (phone messages starting with /)
   claudechat keys     press keys in a session's terminal (`keys <pid> down down enter`, menus)
   claudechat screen   print the visible text of a session's terminal (`screen <pid>`)
+  claudechat answer   answer the open menu as the phone does (`answer <pid> 2`, `answer <pid> ab enter`)
   claudechat hook     Notification hook: forwards \"Claude is waiting\" to the phone";
 
 #[tokio::main(flavor = "current_thread")]
@@ -82,6 +83,13 @@ async fn main() -> anyhow::Result<()> {
             }
             let s = launch::read_screen(pid)?;
             print!("{s}");
+            Ok(())
+        }
+        "answer" => {
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat answer <pid> <2 | ab ab enter | esc>"))?;
+            let text = std::env::args().skip(3).collect::<Vec<_>>().join(" ");
+            let input = launch::parse_input(&text).ok_or_else(|| anyhow::anyhow!("not a menu answer: {text}"))?;
+            println!("{}", launch::act(pid, input).await?);
             Ok(())
         }
         "transcribe" => {

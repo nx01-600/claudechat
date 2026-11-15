@@ -23,6 +23,8 @@ pub enum Msg {
     /// A small file to post inside the chat (images show as photos).
     File { path: String, caption: String },
     Perm { id: String, tool: String, desc: String, preview: String },
+    /// The session typed a command into its own terminal: send its menu to the phone if one opens.
+    WatchMenu,
     // `claudechat start` -> daemon: a starting session shows a question ("trust" or "channels").
     Launch {
         name: String,

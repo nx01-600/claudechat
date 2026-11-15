@@ -17,6 +17,12 @@ you own: one general chat for Claude Code as a whole, plus one chat per session.
   (`y <code>` / `n <code>`) and its "waiting for you" notices go there and nowhere else.
 - Sessions opened from the phone work in away mode: they answer only on the phone and write nothing
   in the terminal. Tell any other session "no tengo acceso al computador" to switch it.
+- Claude Code commands: a message starting with `/` is typed into the session's terminal. If it
+  opens a menu (`/model`, `/config`...), the menu arrives numbered with the cursor marked (→).
+  Answer with the option's number (`2`, `dos`), or keys: `ar`/`ab` (arriba/abajo), `iz`/`de`,
+  `enter`, `esc`, several in one message (`ab ab enter`), typed or spoken. Those answers never
+  reach Claude: if the menu already closed they are dropped with a notice, and keys after the one
+  that closed it are not pressed.
 - Voice messages are transcribed on the PC (Whisper large-v3-turbo on the GPU, claudeTalk's model)
   and reach Claude as text; the audio is deleted after 10 minutes unless you ask to keep it.
 - Files: small ones arrive inside the chat, big ones as a Google Drive link. Files you send are

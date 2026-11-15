@@ -43,6 +43,10 @@ const OFFLINE_GRACE: Duration = Duration::from_secs(30);
 /// (longer than OFFLINE_GRACE, so the last "desconectada" notice still goes out).
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 30_000;
+/// After a menu was last seen in a session, how long a message made only of menu keys ("2",
+/// "enter", "ab") is held back from Claude even if no menu is open: it was meant for the menu
+/// (typed ahead, or late), and delivering it later would look like the owner wrote it.
+const MENU_GRACE: Duration = Duration::from_secs(2 * 60);
 
 struct Sess {
     id: u64,
@@ -69,6 +73,10 @@ struct State {
     stt: Stt,
     hub: crate::hub::Hub,
     next_id: AtomicU64,
+    /// session name -> when a menu was last shown, or expected, there (see MENU_GRACE)
+    menus: Mutex<HashMap<String, Instant>>,
+    /// One menu answer at a time, so quick messages are pressed in order.
+    menu_turn: Mutex<()>,
 }
 
 fn env(name: &str) -> anyhow::Result<String> {
@@ -241,6 +249,10 @@ impl State {
         drop(rooms);
         self.save_rooms().await;
         Ok(id)
+    }
+
+    async fn touch_menu(&self, session: &str) {
+        self.menus.lock().await.insert(session.to_string(), Instant::now());
     }
 
     async fn post(&self, room_id: &OwnedRoomId, text: &str, notice: bool) -> Option<OwnedEventId> {
@@ -567,6 +579,15 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
             Msg::Screen { name } => {
                 let _ = tx.send(Msg::Info { text: screen(&state, &name).await });
             }
+            // A session typed a command into its own terminal (terminal_command): its menu, if
+            // one opens, goes to the session's room.
+            Msg::WatchMenu => {
+                if let Some((_, name)) = &me {
+                    if let (Ok(pid), Ok(room)) = (session_pid(&state, name).await, state.room_for(name).await) {
+                        watch(&state, name, pid, room).await;
+                    }
+                }
+            }
             Msg::Keys { name, keys: k } => {
                 let _ = tx.send(Msg::Info { text: keys(&state, &name, &k).await });
             }
@@ -648,6 +669,8 @@ pub async fn run() -> anyhow::Result<()> {
         stt: Stt::new(),
         hub: Default::default(),
         next_id: AtomicU64::new(1),
+        menus: Default::default(),
+        menu_turn: Default::default(),
     });
     state.save_rooms().await;
 
@@ -799,10 +822,6 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
             state.post(&room_id, &t, false).await;
             return;
         }
-        if let Some(t) = menu_keys(&state, &session, body.trim()).await {
-            state.post(&room_id, &t, false).await;
-            return;
-        }
     }
 
     let mut meta = Map::new();
@@ -820,6 +839,13 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
         }
         body
     };
+    // Menu answers, typed or spoken, go to the menu and never to Claude.
+    if matches!(ev.content.msgtype, MessageType::Text(_) | MessageType::Audio(_)) {
+        if let Some(t) = menu_input(&state, &session, content.trim()).await {
+            state.post(&room_id, &t, false).await;
+            return;
+        }
+    }
     if !state.deliver(&session, content, meta).await {
         state.post(&room_id, &format!("La sesión {session} no está abierta. Pídele a Claude Chat que la abra."), true).await;
     }
@@ -853,12 +879,7 @@ async fn slash(state: &Arc<State>, session: &str, cmd: &str, menu_to: Option<Own
     match tokio::task::spawn_blocking(move || crate::launch::spawn_type(pid, &cmd2)).await {
         Ok(Ok(())) => {
             if let Some(room) = menu_to {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    if let Some(m) = crate::launch::watch_menu(pid).await {
-                        st.post(&room, &m, false).await;
-                    }
-                });
+                watch(state, session, pid, room).await;
             }
             format!("Escrito en la terminal de {session}: {cmd}")
         }
@@ -875,7 +896,10 @@ async fn screen(state: &State, session: &str) -> String {
     };
     match tokio::task::spawn_blocking(move || crate::launch::spawn_screen(pid)).await {
         Ok(Ok(s)) => match crate::launch::menu(&s) {
-            Some(m) => format!("Menú abierto:\n{m}\n\n{}", crate::launch::MENU_HELP),
+            Some(m) => {
+                state.touch_menu(session).await;
+                crate::launch::menu_text(&m)
+            }
             None => crate::launch::tail(&s, 25),
         },
         Ok(Err(e)) => format!("No pude leer la terminal de {session}: {e:#}"),
@@ -883,25 +907,57 @@ async fn screen(state: &State, session: &str) -> String {
     }
 }
 
-/// Press keys in a session's terminal and say what it shows next.
+/// Keys from Claude Chat (session_keys) in a session's terminal: a lone number picks that option.
 async fn keys(state: &State, session: &str, spec: &str) -> String {
+    let Some(input) = crate::launch::parse_input(spec) else {
+        return format!("Teclas desconocidas: {spec}");
+    };
     match session_pid(state, session).await {
-        Ok(pid) => crate::launch::press(pid, spec.to_string()).await.unwrap_or_else(|e| format!("No pude presionar las teclas en {session}: {e:#}")),
+        Ok(pid) => {
+            let _turn = state.menu_turn.lock().await;
+            state.touch_menu(session).await;
+            let r = crate::launch::act(pid, input).await.unwrap_or_else(|e| format!("No pude presionar las teclas en {session}: {e:#}"));
+            state.touch_menu(session).await;
+            r
+        }
         Err(t) => t,
     }
 }
 
-/// Keys from the phone ("2", "abajo enter", "esc") while a menu is open in that session: pressed.
-/// Some(answer) if they were, None if there is no menu (then it is an ordinary message).
-async fn menu_keys(state: &State, session: &str, body: &str) -> Option<String> {
-    crate::launch::parse_keys(body)?;
-    let pid = session_pid(state, session).await.ok()?;
-    let s = tokio::task::spawn_blocking(move || crate::launch::spawn_screen(pid)).await.ok()?.ok()?;
-    crate::launch::menu(&s)?;
-    Some(keys(state, session, body).await)
+/// After typing a command into session `pid`: send its menu to `room` if one opens. The session
+/// counts as in a menu from now, so answers sent before the menu shows are not delivered.
+async fn watch(state: &Arc<State>, session: &str, pid: u32, room: OwnedRoomId) {
+    state.touch_menu(session).await;
+    let (st, name) = (state.clone(), session.to_string());
+    tokio::spawn(async move {
+        if let Some(m) = crate::launch::watch_menu(pid).await {
+            st.touch_menu(&name).await;
+            st.post(&room, &m, false).await;
+        }
+    });
 }
 
-/// A phone message for the headless hub, with voice and files turned into text lines.
+/// A phone message made only of menu keys ("2", "dos", "ab ab enter", "esc"): Some(answer) if it
+/// went to a menu or was held back, None if it is an ordinary message for Claude.
+async fn menu_input(state: &State, session: &str, body: &str) -> Option<String> {
+    let input = crate::launch::parse_input(body)?;
+    let recent = state.menus.lock().await.get(session).is_some_and(|t| t.elapsed() < MENU_GRACE);
+    let held = || format!("No hay un menú abierto en {session}, así que no le pasé «{body}» a Claude. Si era para Claude, escríbelo con más palabras.");
+    let _turn = state.menu_turn.lock().await;
+    let pid = match session_pid(state, session).await {
+        Ok(p) => p,
+        Err(t) => return recent.then_some(t),
+    };
+    if !matches!(crate::launch::open_menu(pid).await, Ok((Some(_), _))) {
+        return recent.then(held);
+    }
+    state.touch_menu(session).await;
+    let r = crate::launch::act(pid, input).await.unwrap_or_else(|e| format!("No pude presionar las teclas en {session}: {e:#}"));
+    state.touch_menu(session).await;
+    Some(r)
+}
+
+// A phone message for the headless hub, with voice and files turned into text lines.
 async fn to_hub(state: &State, room_id: &OwnedRoomId, body: String, msg: &MessageType, mut meta: Map<String, Value>) {
     if !crate::hub::is_on() {
         state.post(room_id, "Claude Chat está apagado. Escribe activate para encenderlo.", true).await;
