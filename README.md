@@ -22,7 +22,11 @@ you own: one general chat for Claude Code as a whole, plus one chat per session.
   Answer with the option's number (`2`, `dos`), or keys: `ar`/`ab` (arriba/abajo), `iz`/`de`,
   `enter`, `esc`, several in one message (`ab ab enter`), typed or spoken. Those answers never
   reach Claude: if the menu already closed they are dropped with a notice, and keys after the one
-  that closed it are not pressed.
+  that closed it are not pressed. Screens that only show information (`/usage`, `/status`,
+  `/stats`, `/cost`, `/help`) arrive as text once loaded and are then closed with Esc, since
+  Claude answers nothing while one is open.
+- Messages are handled once each: after the PC sleeps or loses the network, the Matrix sync
+  resumes where it stopped instead of handing back old messages.
 - Voice messages are transcribed on the PC (Whisper large-v3-turbo on the GPU, claudeTalk's model)
   and reach Claude as text; the audio is deleted after 10 minutes unless you ask to keep it.
 - Files: small ones arrive inside the chat, big ones as a Google Drive link. Files you send are

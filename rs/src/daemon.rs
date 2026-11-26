@@ -3,7 +3,7 @@
 //! which belongs to the hub session (general questions, opening and closing sessions), plus one
 //! room per session. Each session talks only in its own room.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +77,8 @@ struct State {
     menus: Mutex<HashMap<String, Instant>>,
     /// One menu answer at a time, so quick messages are pressed in order.
     menu_turn: Mutex<()>,
+    /// The owner's latest events, so none is handled twice.
+    seen: Mutex<VecDeque<OwnedEventId>>,
 }
 
 fn env(name: &str) -> anyhow::Result<String> {
@@ -641,7 +643,7 @@ pub async fn run() -> anyhow::Result<()> {
     }
 
     // Skip whatever arrived while the daemon was off: sync once before adding handlers.
-    let first = client.sync_once(SyncSettings::default()).await?;
+    client.sync_once(SyncSettings::default()).await?;
 
     let mut rooms = load_rooms();
     // The old "Claude · General" room becomes Claude Chat (same room, renamed).
@@ -671,6 +673,7 @@ pub async fn run() -> anyhow::Result<()> {
         next_id: AtomicU64::new(1),
         menus: Default::default(),
         menu_turn: Default::default(),
+        seen: Default::default(),
     });
     state.save_rooms().await;
 
@@ -679,10 +682,12 @@ pub async fn run() -> anyhow::Result<()> {
     // Accept nothing else: the bot only lives in rooms it created.
 
     let sync_client = client.clone();
-    let token = first.next_batch;
     tokio::spawn(async move {
         loop {
-            let settings = SyncSettings::default().token(token.clone()).timeout(Duration::from_secs(30));
+            // No token: the SDK resumes from the last sync it stored. A fixed token here made every
+            // restart after a failed sync (the PC asleep, the network gone) replay each message
+            // since the daemon started.
+            let settings = SyncSettings::default().timeout(Duration::from_secs(30));
             if let Err(e) = sync_client.sync(settings).await {
                 log(format!("sync stopped: {e}, retrying in 10 s"));
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -771,6 +776,19 @@ mod tests {
 async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state): Ctx<Arc<State>>) {
     if ev.sender != state.owner || ev.sender == state.me {
         return;
+    }
+    // Each event once, even if a sync hands it back: a replay would retype slash commands,
+    // re-answer permissions and deliver old messages to Claude as new.
+    {
+        let mut seen = state.seen.lock().await;
+        if seen.contains(&ev.event_id) {
+            log(format!("duplicate event {} skipped", ev.event_id));
+            return;
+        }
+        if seen.len() >= 1000 {
+            seen.pop_front();
+        }
+        seen.push_back(ev.event_id.clone());
     }
     if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
         return; // edits
@@ -950,7 +968,8 @@ async fn menu_input(state: &State, session: &str, body: &str) -> Option<String> 
         Ok(p) => p,
         Err(t) => return recent.then_some(t),
     };
-    let open = matches!(crate::launch::open_menu(pid).await, Ok((Some(_), _)));
+    // A panel (/usage) counts as open too, so "esc" from the phone closes it.
+    let open = matches!(crate::launch::open_menu(pid).await, Ok((m, s)) if m.is_some() || crate::launch::panel(&s).is_some());
     match crate::router::menu_route(input.is_some(), recent, open) {
         MenuRoute::Deliver => None,
         MenuRoute::HoldClosed => Some(format!("No hay un menú abierto en {session}, así que no le pasé «{body}» a Claude. Si era para Claude, escríbelo con más palabras.")),

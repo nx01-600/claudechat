@@ -413,6 +413,34 @@ pub fn menu(screen: &str) -> Option<Menu> {
     Some(Menu { text: text.join("\n"), numbers, cursor })
 }
 
+/// Claude Code's spinner glyphs, in front of lines like "✽ Loading your Claude Code stats…".
+const SPINNER: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*'];
+
+/// A read-only panel filling the screen (/usage, /status, /stats, /cost, /help): a "▔" border
+/// with no input box below it and no cursor in it (a dialog with a cursor is a menu). Its text
+/// for the phone, without the bar graphics, and whether part of it is still loading.
+pub fn panel(screen: &str) -> Option<(String, bool)> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let top = lines.iter().rposition(|l| l.trim_start().starts_with('▔'))?;
+    let body = &lines[top + 1..];
+    if body.iter().any(|l| l.trim_start().starts_with('─') || pointed(l).is_some()) {
+        return None;
+    }
+    let (mut out, mut loading) = (vec![], false);
+    for l in body {
+        // Bars (█▌░▒▓) go and their "31% used" stays; heatmap rows, mostly "·", go whole.
+        let t: String = l.chars().filter(|c| !('\u{2580}'..='\u{259F}').contains(c)).collect();
+        let t = squeeze(t.trim().trim_end_matches(['↓', '↑']).trim_end());
+        let dots = t.chars().filter(|&c| c == '·').count();
+        if t.is_empty() || dots * 2 > t.chars().filter(|c| !c.is_whitespace()).count() {
+            continue;
+        }
+        loading |= t.starts_with(SPINNER) && t.ends_with('…');
+        out.push(t);
+    }
+    Some((out.join("\n"), loading))
+}
+
 /// The last `n` non-empty lines of `screen`.
 pub fn tail(screen: &str, n: usize) -> String {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
@@ -447,13 +475,28 @@ pub async fn open_menu(pid: u32) -> anyhow::Result<(Option<Menu>, String)> {
 }
 
 /// After a command was typed into session `pid`: watch its screen for up to a minute and return
-/// the menu if one opens (it opens once the session's current turn ends).
+/// the menu if one opens (it opens once the session's current turn ends). A read-only panel
+/// (/usage) is returned once loaded and unchanged for a second, then closed with Esc: while it is
+/// open Claude answers nothing.
 pub async fn watch_menu(pid: u32) -> Option<String> {
+    let (mut last, mut seen) = (None, 0);
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Some(m) = menu(&screen_of(pid).await.ok()?) {
+        let s = screen_of(pid).await.ok()?;
+        if let Some(m) = menu(&s) {
             return Some(menu_text(&m));
         }
+        let Some((text, loading)) = panel(&s) else {
+            last = None;
+            continue;
+        };
+        seen += 1;
+        // Still loading after 20 s: send what is there rather than leave it open.
+        if (!loading && last.as_ref() == Some(&text)) || seen >= 20 {
+            press_keys(pid, "esc".into()).await.ok()?;
+            return Some(format!("{text}\n\n(Cerré esta pantalla con Esc para que Claude siga respondiendo.)"));
+        }
+        last = Some(text);
     }
     None
 }
@@ -715,6 +758,66 @@ mod tests {
         let closed = format!("{MODEL_MENU}────\n> \n────\n  status line\n");
         assert!(menu(&closed).is_none());
         assert!(menu("hello\n> \n").is_none());
+    }
+
+    // /usage while it still scans, below older output (Claude Code 2026-11).
+    const USAGE_PANEL: &str = "✻ Brewed for 11s · done 11:43 a.m.
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Settings  Status   Config   Usage   Stats
+
+  Current session
+  ███████████████▌                                   31% used
+  Resets 2:40pm (America/Bogota)
+
+  Current week (all models)
+  ███████████████████████████                        54% used
+  Resets Nov 30, 3pm (America/Bogota)
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer only
+  · Scanning local sessions…
+                                                                                  ↓
+";
+
+    const STATS_PANEL: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Settings  Status   Config   Usage   Stats
+   Overview   Models
+      Nov Dec Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov
+  Mon ···········░··▒·░▒▒▒▓▒█▓·······················░██▓▓
+      ···········░·▒░░▒·░▒▓███·······················▓░▓██
+  Favorite model: Opus 5.5        Total tokens: 11.0b
+";
+
+    const HELP_PANEL: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Help  General   Commands   Custom commands
+  Shortcuts
+  ! for shell mode        esc esc to clear input             ctrl+shift+- to undo
+  ←/→ to switch · Esc to close
+";
+
+    #[test]
+    fn panels() {
+        let (t, loading) = panel(USAGE_PANEL).unwrap();
+        assert!(loading);
+        assert!(t.starts_with("Settings  Status  Config  Usage  Stats\nCurrent session\n31% used\nResets 2:40pm"), "{t}");
+        assert!(t.contains("54% used") && !t.contains('█') && !t.contains('↓'), "{t}");
+        let loaded = USAGE_PANEL.replace("· Scanning local sessions…", "75%  Start fresh when you switch tasks · run /clear");
+        assert!(!panel(&loaded).unwrap().1);
+
+        let (s, loading) = panel(STATS_PANEL).unwrap();
+        assert!(!loading);
+        assert!(!s.contains("···") && s.ends_with("Favorite model: Opus 5.5  Total tokens: 11.0b"), "{s}");
+        assert!(panel("▔▔▔▔\n  Settings  Status\n  ✽ Loading your Claude Code stats…\n").unwrap().1);
+
+        // Not a menu (no cursor), but a panel.
+        assert!(menu(HELP_PANEL).is_none() && panel(HELP_PANEL).is_some());
+
+        // Dialogs with a cursor are menus, and a closed panel leaves the input box below it.
+        for m in [MODEL_MENU, CONFIG_MENU, SCROLLED_MENU] {
+            assert!(panel(m).is_none());
+        }
+        assert!(panel(&format!("{USAGE_PANEL}  ⎿  Settings dialog dismissed\n────\n❯\n────\n  status line\n")).is_none());
+        assert!(panel("  ⎿  Context usage\n     ⛁ ⛁ ⛶   Opus 5.5\n────\n❯\n────\n").is_none());
     }
 
     #[test]
