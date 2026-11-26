@@ -359,7 +359,7 @@ fn squeeze(t: &str) -> String {
 pub fn menu(screen: &str) -> Option<Menu> {
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let bottom = &lines[lines.len().saturating_sub(30)..];
-    let hint = bottom.iter().rposition(|l| ["Esc to", "Enter to", "to select", "to confirm", "to cancel"].iter().any(|h| l.contains(h)))?;
+    let hint = bottom.iter().rposition(|l| ["Esc to", "Enter to", "to select", "to confirm", "to cancel", "to close", "to navigate"].iter().any(|h| l.contains(h)))?;
     if bottom[hint..].iter().any(|l| is_rule(l)) {
         return None; // the hint is old output; the input box is open below it
     }
@@ -726,6 +726,18 @@ mod tests {
    Enter to confirm · Esc to exit
 ";
 
+    const PERMISSIONS_MENU: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Permissions  Recently blocked   Allow   Ask   Deny   Auto mode   Workspace
+  Claude Code won't ask before using allowed tools.
+  ╭──────────────────────────────────────────╮
+  │ ⌕ Search…                                │
+  ╰──────────────────────────────────────────╯
+  ❯ Add a new rule…
+    Bash(ffmpeg:*)
+    Bash(ffprobe:*)
+  ↓ to navigate · ←/→ to switch · / to search · n to close
+";
+
     #[test]
     fn menus() {
         let m = menu(MODEL_MENU).unwrap();
@@ -753,6 +765,11 @@ mod tests {
         assert_eq!(s.cursor, 3);
         assert!(s.text.contains("    3. Fable 5.2") && s.text.contains("→ · ▾  More models") && s.text.contains("… +7 models"), "{}", s.text);
         assert!(t.text.contains("→ 1. Yes, proceed\n    2. No, exit"), "{}", t.text);
+
+        // Footer without Esc / Enter.
+        let p = menu(PERMISSIONS_MENU).unwrap();
+        assert_eq!((p.cursor, p.numbers.len()), (0, 3));
+        assert!(p.text.contains("→ 1. Add a new rule…"), "{}", p.text);
 
         // Input box open below an old hint: no menu.
         let closed = format!("{MODEL_MENU}────\n> \n────\n  status line\n");
@@ -813,7 +830,7 @@ mod tests {
         assert!(menu(HELP_PANEL).is_none() && panel(HELP_PANEL).is_some());
 
         // Dialogs with a cursor are menus, and a closed panel leaves the input box below it.
-        for m in [MODEL_MENU, CONFIG_MENU, SCROLLED_MENU] {
+        for m in [MODEL_MENU, CONFIG_MENU, SCROLLED_MENU, PERMISSIONS_MENU] {
             assert!(panel(m).is_none());
         }
         assert!(panel(&format!("{USAGE_PANEL}  ⎿  Settings dialog dismissed\n────\n❯\n────\n  status line\n")).is_none());
