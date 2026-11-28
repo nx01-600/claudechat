@@ -1,9 +1,8 @@
 //! Opening Claude Code sessions from the phone.
 //!
 //! `open_tab` writes a Warp tab config and opens it (warp://tab_config/<name>); the tab runs
-//! `claudechat start ...`. `start` runs `claude` with the channel flags in the same console, asks
-//! the phone (through the daemon) to accept Claude Code's startup questions, and on "si" types
-//! Enter into the console.
+//! `claudechat start ...`. `start` runs `claude` with the channel flags in the same console and
+//! answers Claude Code's startup questions itself (trust this folder, development channels).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,8 +79,31 @@ pub fn open_tab(dir: &Path, args: &[String]) -> anyhow::Result<()> {
     let name = format!("claudechat-{stamp}");
     let exe = if paths::bin().is_file() { paths::bin() } else { std::env::current_exe()? };
     std::fs::write(folder.join(format!("{name}.toml")), tab_toml(&name, dir, &exe, args)?)?;
-    Command::new("cmd").args(["/C", "start", "", &format!("warp://tab_config/{name}")]).spawn().context("opening Warp")?;
+    shell_open(&format!("warp://tab_config/{name}"))
+}
+
+/// Open through Explorer, as a double click would: if this starts Warp, Warp (and every tab in
+/// it) gets the user's own environment, not the hub's (hub flags, wallenv secrets).
+fn shell_open(target: &str) -> anyhow::Result<()> {
+    // explorer.exe exits with 1 even when it worked: only a failed spawn is an error.
+    Command::new("explorer.exe").arg(target).spawn().context("opening through Explorer")?;
     Ok(())
+}
+
+/// Emergency route when Warp does not respond: a plain console window running the session.
+pub fn open_console(dir: &Path, args: &[String]) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        bail!("{} is not a folder", dir.display());
+    }
+    let exe = if paths::bin().is_file() { paths::bin() } else { std::env::current_exe()? };
+    let (d, e) = (dir.to_string_lossy(), exe.to_string_lossy());
+    if d.contains('"') || d.contains('%') || e.contains('"') {
+        bail!("paths with quotes or % are not supported: {d}");
+    }
+    let args: String = args.iter().map(|a| format!(" {a}")).collect();
+    let script = paths::home().join("open-session.cmd");
+    std::fs::write(&script, format!("@echo off\r\nchcp 65001 >nul\r\ncd /d \"{d}\"\r\n\"{e}\" start{args}\r\n"))?;
+    shell_open(&script.to_string_lossy())
 }
 
 /// One key press: (virtual key, scan code, character).
@@ -189,14 +211,6 @@ unsafe fn write_keys(input: windows_sys::Win32::Foundation::HANDLE, keys: &[Key]
     }
     let mut written = 0;
     unsafe { WriteConsoleInputW(input, recs.as_ptr(), recs.len() as u32, &mut written) != 0 }
-}
-
-/// Type Enter into this process's console (which `claude`, our child, is reading).
-fn press_enter() {
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
-    unsafe {
-        write_keys(GetStdHandle(STD_INPUT_HANDLE), &[ENTER]);
-    }
 }
 
 /// Attach to the console of process `pid` and run `f` with its "CONIN$" or "CONOUT$". Only in a
@@ -581,31 +595,63 @@ async fn daemon_link() -> Option<tokio::net::windows::named_pipe::NamedPipeClien
     None
 }
 
-/// After Enter, how long the session gets to connect before we assume a second startup question
-/// (trust this folder came first, development channels is next) and press Enter again.
-const SECOND_ENTER_AFTER: Duration = Duration::from_secs(4);
+/// Claude Code's startup questions on screen: the dialog's title and its "yes" option (the
+/// selected one when it opens).
+const CHANNELS_Q: (&str, &str) = ("Loading development channels", "I am using this for local development");
+const TRUST_Q: (&str, &str) = ("Quick safety check", "Yes, I trust this folder");
 
-/// `claudechat start [claude args]`: run claude with the channels. Claude Code asks one or two
-/// startup questions (trust this folder, only for a new folder; development channels, always).
-/// The console is not readable under Warp, so the phone gets one question for both; "si" presses
-/// Enter (the default option is "yes" in both), and again if the session has not connected
-/// SECOND_ENTER_AFTER later. "no" ends the session.
+fn shows(screen: &str, q: (&str, &str)) -> bool {
+    screen.contains(q.0) && screen.contains(q.1)
+}
+
+/// For up to a minute and a half, press Enter on Claude Code's startup questions in the console
+/// of `pid`: trust this folder (only if `trust`) and development channels, once each. Development
+/// channels is always asked, and last, so it ends the watch.
+pub async fn accept_startup(pid: u32, trust: bool) {
+    let mut trusted = !trust;
+    for _ in 0..130 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let Ok(s) = screen_of(pid).await else { continue };
+        if shows(&s, CHANNELS_Q) {
+            let _ = press_keys(pid, "enter".into()).await;
+            return;
+        }
+        if !trusted && shows(&s, TRUST_Q) {
+            let _ = press_keys(pid, "enter".into()).await;
+            trusted = true;
+        }
+    }
+}
+
+/// How long a session opened from the phone gets to link up before Claude Chat hears about it.
+const CONNECT_WITHIN: Duration = Duration::from_secs(120);
+
+/// `claudechat start [claude args]`: run claude with the channels and answer its startup
+/// questions (the owner asked for this folder, so trusting it is theirs too). If the session has
+/// not linked up after CONNECT_WITHIN, Claude Chat gets the end of its screen.
 pub async fn start(args: Vec<String>) -> anyhow::Result<()> {
     let dir = std::env::current_dir()?;
     let mut cmd = tokio::process::Command::new("claude");
     // Opened from the phone: away mode, nothing worth writing in the terminal.
     cmd.arg("--dangerously-skip-permissions").args(&args).args(channel_args()).env("CLAUDECONNECT_CHANNEL", "1").env("CLAUDECHAT_REMOTE", "1");
+    // A Warp the hub started carries the hub's Claude Code variables: not this session's.
+    for v in ["CLAUDECHAT_HUB", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PROJECT_DIR", "CLAUDECODE"] {
+        cmd.env_remove(v);
+    }
     let mut child = cmd.spawn().context("starting claude (is it on PATH?)")?;
     let name = crate::mcp::session_name(&dir);
+    // Same console as claude: this process's screen and keys are its.
+    tokio::spawn(accept_startup(std::process::id(), true));
 
-    // Messages from the daemon: Verdict (the answer) or Info (the session connected).
+    // The daemon answers Info when the session links up.
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+    let mut w = None;
     if let Some(pipe) = daemon_link().await {
-        let (r, mut w) = tokio::io::split(pipe);
-        let ask = Msg::Launch { name, dir: dir.to_string_lossy().into(), prompt: "startup".into() };
-        if w.write_all(ipc::encode(&ask).as_bytes()).await.is_ok() {
+        let (r, mut wr) = tokio::io::split(pipe);
+        let ask = Msg::Launch { name: name.clone(), dir: dir.to_string_lossy().into(), prompt: String::new() };
+        if wr.write_all(ipc::encode(&ask).as_bytes()).await.is_ok() {
+            w = Some(wr);
             tokio::spawn(async move {
-                let _keep_open = w;
                 let mut lines = BufReader::new(r).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Some(m) = ipc::decode(&line) {
@@ -616,31 +662,23 @@ pub async fn start(args: Vec<String>) -> anyhow::Result<()> {
         }
     }
 
-    let mut second_enter: Option<tokio::time::Instant> = None;
+    let late = tokio::time::sleep(CONNECT_WITHIN);
+    tokio::pin!(late);
     loop {
-        let wait_second = async {
-            match second_enter {
-                Some(t) => tokio::time::sleep_until(t).await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             status = child.wait() => std::process::exit(status?.code().unwrap_or(0)),
             m = msg_rx.recv() => match m {
-                Some(Msg::Verdict { allow: true, .. }) => {
-                    press_enter();
-                    second_enter = Some(tokio::time::Instant::now() + SECOND_ENTER_AFTER);
-                }
-                Some(Msg::Verdict { allow: false, .. }) => {
-                    let _ = child.kill().await;
-                    break;
-                }
-                Some(Msg::Info { .. }) | None => break, // connected, or no daemon
+                Some(Msg::Info { .. }) | None => break, // linked up, or no daemon
                 _ => {}
             },
-            _ = wait_second => {
-                press_enter();
-                second_enter = None;
+            _ = &mut late => {
+                // Sent without Hello, so it lands in Claude Chat.
+                if let Some(wr) = w.as_mut() {
+                    let screen = screen_of(std::process::id()).await.map(|s| tail(&s, 12)).unwrap_or_default();
+                    let text = format!("La sesión {name} ({}) no se conectó en {} s. Su pantalla:\n{screen}", dir.display(), CONNECT_WITHIN.as_secs());
+                    let _ = wr.write_all(ipc::encode(&Msg::Reply { text }).as_bytes()).await;
+                }
+                break;
             }
         }
     }
@@ -651,6 +689,24 @@ pub async fn start(args: Vec<String>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Read from a Warp tab with `claudechat screen` (Claude Code 2.1.332).
+    const CHANNELS_DIALOG: &str = "  WARNING: Loading development channels
+  --dangerously-load-development-channels is for local channel development only. Do not use this option to run channels you have downloaded off the internet.
+  Please use --channels to run a list of approved channels.
+  Channels: server:claudechat
+  > 1. I am using this for local development
+    2. Exit
+  Enter to confirm · n to cancel
+";
+
+    #[test]
+    fn startup_questions() {
+        assert!(shows(CHANNELS_DIALOG, CHANNELS_Q));
+        assert!(!shows(CHANNELS_DIALOG, TRUST_Q));
+        // Only the dialog itself: the title quoted in a conversation is not it.
+        assert!(!shows("> WARNING: Loading development channels, what is that?", CHANNELS_Q));
+    }
 
     #[test]
     fn modes() {

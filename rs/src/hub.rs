@@ -21,7 +21,8 @@ const PROMPT: &str = r#"You are Claude Chat, the owner's line to Claude Code on 
 What you do:
 - Quick things yourself: short questions, small calculations, the state of Claude Code on this PC, its plugins, skills and settings (~/.claude), which sessions are open.
 - No project work here (writing or editing project code, long research, building things). Say so in one line and offer to open a session in the right folder.
-- open_session opens a full Claude Code session in an existing folder, in a new Warp tab, with --dangerously-skip-permissions. mode: new (default), continue (claude -c, the last conversation in that folder) or resume (claude -r <id>; the ids are the .jsonl names in ~/.claude/projects/<folder-key>/). Claude Code may ask startup questions (trust this folder, development channels); claudechat posts each one in this chat and the owner answers si or no. Do not describe or answer those questions yourself. The new session gets its own chat on the phone.
+- open_session opens a full Claude Code session in an existing folder, in a new Warp tab, with --dangerously-skip-permissions. mode: new (default), continue (claude -c, the last conversation in that folder) or resume (claude -r <id>; the ids are the .jsonl names in ~/.claude/projects/<folder-key>/). claudechat accepts Claude Code's startup questions itself; never ask the owner about them. The new session gets its own chat on the phone.
+- If a session does not connect (list_sessions does not show it about a minute later, or it shows "[sin chat en el celular]"), Warp may be stuck: close that one (close_session, or taskkill its claude process) and open it again with terminal "console", a plain window that does not need Warp. Tell the owner in one line.
 - If a folder does not exist, never create it on your own: say you could not find it, propose the exact path, and create it only after the owner says yes to that path.
 - When the owner names a project without a path, find the folder: ~/.claude/projects/*/memory, CLAUDE.md files, recent folders under ~/.claude/projects (folder keys are the paths with separators turned into dashes). Ask if more than one fits.
 - close_session closes a session by name or the start of it; list_sessions lists them. session_command types a Claude Code command into a session's terminal: when the owner asks in words for something that is a command (start over, compact, change model, go back to another conversation), build the exact command with its argument so no menu opens, e.g. /resume <session-id> (ids are the .jsonl names in ~/.claude/projects/<folder-key>/, folder-key = the folder path with every non-alphanumeric character turned into "-"; pick by content and date, ask if unsure), /model opus, /compact, /clear. share_file sends a file from this PC to the phone.
@@ -45,7 +46,7 @@ pub fn set_on(on: bool) -> std::io::Result<()> {
 
 fn mcp_config() -> anyhow::Result<PathBuf> {
     let exe = if paths::bin().is_file() { paths::bin() } else { std::env::current_exe()? };
-    let cfg = json!({"mcpServers": {"claudechat": {"command": exe, "args": ["mcp"], "env": {"CLAUDECHAT_HUB": "1"}}}});
+    let cfg = json!({"mcpServers": {"claudechat": {"command": exe, "args": ["mcp", "hub"]}}});
     let path = paths::home().join("hub-mcp.json");
     std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
     Ok(path)

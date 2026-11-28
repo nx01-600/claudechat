@@ -17,6 +17,8 @@ async fn shim_talks_to_daemon() {
         .arg("mcp")
         .env("CLAUDECHAT_PIPE", &pipe)
         .env("CLAUDE_PROJECT_DIR", r"C:\x\Okun Web")
+        // Leaked from the hub (a Warp it started): must not turn a session into the hub.
+        .env("CLAUDECHAT_HUB", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

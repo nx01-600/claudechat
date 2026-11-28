@@ -11,8 +11,11 @@ you own: one general chat for Claude Code as a whole, plus one chat per session.
   folders from your memories when you only name the project, and asks before creating a folder.
   Turn it on or off from the claudechat icon in the Windows notification area.
 - When it opens a session, a new Warp tab starts `claude --dangerously-skip-permissions` (`-c` /
-  `-r <id>` if asked). Claude Code's startup questions (trust a new folder, development channels)
-  arrive in Claude Chat as one question: answer `si` and claudechat presses Enter for you.
+  `-r <id>` if asked). claudechat accepts Claude Code's startup questions itself (trust a new
+  folder, development channels); if the session has not connected after 2 minutes, Claude Chat's
+  room gets its screen. Warp is opened through Explorer, so a Warp started this way gets your
+  normal environment, not Claude Chat's. If Warp does not respond, Claude Chat can open the
+  session in a plain console window instead.
 - **Claude · <folder>**: one room per session. Everything that session says, its permission prompts
   (`y <code>` / `n <code>`) and its "waiting for you" notices go there and nowhere else.
 - Sessions opened from the phone work in away mode: they answer only on the phone and write nothing
@@ -40,13 +43,14 @@ Two Rust binaries in `~/.claudechat/bin`:
 |---|---|
 | `claudechat daemon` | Matrix bridge: one login, one end-to-end encrypted device, rooms, routing, Whisper, and the Claude Chat process (`claude -p`, stream-json). Runs while the tray or sessions are open, or Claude Chat is on |
 | `claudechat mcp` | Channel server Claude Code starts in each session; talks to the daemon over a named pipe |
-| `claudechat start` | What a Warp tab opened from the phone runs: `claude` with the channels, relaying the startup questions |
+| `claudechat start` | What a Warp tab opened from the phone runs: `claude` with the channels, accepting the startup questions |
 | `claudechat hook` | Forwards idle notifications to the daemon |
 | `claudechat-tray` | Notification-area icon: Claude Chat on/off; starts with Windows and keeps the daemon up, so `activate` works from the phone |
 
 `claudechat on` installs a `claude` function in the PowerShell profile that adds the claudechat and
-claudeconnect channels to interactive sessions. `claude -p`, `claude mcp ...` and similar pass
-through untouched.
+claudeconnect channels to interactive sessions, and accepts the development-channels notice in
+the background (`claudechat accept`); trust questions for new folders are still yours. `claude -p`,
+`claude mcp ...` and similar pass through untouched.
 
 ## Setup
 

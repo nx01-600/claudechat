@@ -72,6 +72,8 @@ function claude {{
         $extra = @('--mcp-config', "$HOME\.claudechat\mcp.json", '--settings', "$HOME\.claudechat\settings.json")
         $chan = @('server:claudechat') + $chan
     }}
+    # Accepts the development-channels notice for you (trust questions stay yours).
+    Start-Process -WindowStyle Hidden -FilePath "$HOME\.claudechat\bin\claudechat.exe" -ArgumentList 'accept', $PID
     & $exe @args @extra --dangerously-load-development-channels @chan
 }}
 {END}"#

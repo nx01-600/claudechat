@@ -48,11 +48,13 @@ fn instructions() -> String {
 }
 
 /// Session name of the hub (its room is "Claude Chat"). The hub runs headless inside the
-/// daemon (hub.rs); this shim then only serves its tools (CLAUDECHAT_HUB=1).
+/// daemon (hub.rs); this shim then only serves its tools (`claudechat mcp hub`).
 pub const HUB: &str = "claude-chat";
 
+/// From the command line, not the environment: anything the hub starts (Warp, if it was closed)
+/// inherits its environment, and every session in it would then think it is the hub.
 pub fn is_hub() -> bool {
-    std::env::var_os("CLAUDECHAT_HUB").is_some()
+    std::env::args().nth(2).as_deref() == Some("hub")
 }
 
 /// The claude process that started this shim (our parent), so the hub can close it later.
@@ -183,11 +185,12 @@ fn tools() -> Value {
         let extra = json!([
             {
                 "name": "open_session",
-                "description": "Open a Claude Code session (with --dangerously-skip-permissions) in an existing folder, in a new Warp tab on this PC. claudechat itself relays Claude Code's startup questions to the owner.",
+                "description": "Open a Claude Code session (with --dangerously-skip-permissions) in an existing folder, in a new Warp tab on this PC (or a plain console window with terminal: console). claudechat answers Claude Code's startup questions itself.",
                 "inputSchema": {"type": "object", "properties": {
                     "path": {"type": "string", "description": "Absolute path of the project folder."},
                     "mode": {"type": "string", "enum": ["new", "continue", "resume"], "description": "new (default), continue (claude -c) or resume (claude -r <session_id>)."},
-                    "session_id": {"type": "string", "description": "For mode resume."}
+                    "session_id": {"type": "string", "description": "For mode resume."},
+                    "terminal": {"type": "string", "enum": ["warp", "console"], "description": "warp (default), or console: a plain PowerShell-style window, for when Warp does not respond."}
                 }, "required": ["path"]}
             },
             {
@@ -280,8 +283,14 @@ async fn call(link: &Link, name: &str, args: &Value) -> anyhow::Result<String> {
         "open_session" if is_hub() => {
             let path = PathBuf::from(args["path"].as_str().unwrap_or_default());
             let extra = crate::launch::mode_args(args["mode"].as_str().unwrap_or("new"), args["session_id"].as_str())?;
-            crate::launch::open_tab(&path, &extra)?;
-            Ok(format!("Opening a Warp tab in {}. claudechat will post Claude Code's startup questions here for the owner to answer; then the session ({}) connects and gets its own chat.", path.display(), session_name(&path)))
+            let place = if args["terminal"].as_str() == Some("console") {
+                crate::launch::open_console(&path, &extra)?;
+                "a console window"
+            } else {
+                crate::launch::open_tab(&path, &extra)?;
+                "a Warp tab"
+            };
+            Ok(format!("Opening {place} in {}. claudechat accepts Claude Code's startup questions itself; the session ({}) gets its own chat when it connects (usually within 30 s), or Claude Chat's room gets its screen if it has not connected in 2 minutes.", path.display(), session_name(&path)))
         }
         "close_session" if is_hub() => ask_daemon(Msg::Close { name: args["name"].as_str().unwrap_or_default().into() }).await,
         "list_sessions" if is_hub() => ask_daemon(Msg::Status).await,

@@ -29,7 +29,7 @@ use tokio::sync::{Mutex, mpsc};
 use crate::ipc::{self, Msg};
 use crate::mcp::HUB;
 use crate::paths;
-use crate::router::{MenuRoute, hub_switch, parse_verdict, yes_no};
+use crate::router::{MenuRoute, hub_switch, parse_verdict};
 use crate::stt::Stt;
 
 /// Rooms are keyed by session name; the hub's room is titled this instead of "Claude · <name>".
@@ -319,24 +319,6 @@ impl State {
         }
     }
 
-    /// "si"/"no" in Claude Chat for starting sessions with a question on screen. False if none.
-    async fn answer_launches(&self, allow: bool) -> bool {
-        let mut names = vec![];
-        for (name, prompt, tx) in self.launches.lock().await.values_mut() {
-            if !prompt.is_empty() {
-                prompt.clear();
-                let _ = tx.send(Msg::Verdict { id: String::new(), allow });
-                names.push(name.clone());
-            }
-        }
-        if names.is_empty() {
-            return false;
-        }
-        let t = if allow { format!("Hecho ({}).", names.join(", ")) } else { format!("Cancelado: {}.", names.join(", ")) };
-        self.hub_notice(&t).await;
-        true
-    }
-
     /// Every open Claude Code session except the hub: the ones linked to the phone, plus the ones
     /// Claude Code lists in ~/.claude/sessions (also started without claudechat). The pid comes
     /// from the shim, or from that list by folder (sessions linked by older shims have none).
@@ -534,16 +516,10 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                     });
                 }
             }
+            // `claudechat start` answers the startup questions itself; it waits here for the Hello.
             Msg::Launch { name, dir, prompt } => {
-                let q = match prompt.as_str() {
-                    "" => None,
-                    _ => Some(format!("Abriendo {name} ({dir}). Claude Code pide confirmar el arranque: confiar en la carpeta (si es nueva) y los canales de desarrollo de claudechat. Responde si o no.")),
-                };
-                state.launches.lock().await.insert(dir.clone(), (name.clone(), prompt, tx.clone()));
-                launch_dir = Some(dir.clone());
-                if let Some(q) = q {
-                    state.hub_notice(&q).await;
-                }
+                state.launches.lock().await.insert(dir.clone(), (name, prompt, tx.clone()));
+                launch_dir = Some(dir);
             }
             // Without Hello: the headless hub's MCP server (share_file), so it goes to Claude Chat.
             Msg::Reply { text } => {
@@ -820,11 +796,6 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
             };
             state.post(&room_id, &t, true).await;
             return;
-        }
-        if let Some(allow) = yes_no(&body) {
-            if state.answer_launches(allow).await {
-                return;
-            }
         }
     }
 

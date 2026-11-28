@@ -28,7 +28,9 @@ const HELP: &str = "claudechat - Claude Code sessions in your phone (Matrix / El
 Used internally:
   claudechat daemon   the Matrix bridge, alive while sessions are open (run through `wallenv run --`)
   claudechat mcp      the channel server Claude Code starts in each session
-  claudechat start    run claude (-c / -r id) with the channels; the phone accepts the notice
+  claudechat start    run claude (-c / -r id) with the channels, accepting the startup questions
+  claudechat accept   accept the development-channels notice in the console of <pid> (the
+                      PowerShell `claude` function runs it in the background)
   claudechat type     type text + Enter into a session's terminal (phone messages starting with /)
   claudechat keys     press keys in a session's terminal (`keys <pid> down down enter`, menus)
   claudechat screen   print the visible text of a session's terminal (`screen <pid>`)
@@ -72,6 +74,11 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         "start" => launch::start(std::env::args().skip(2).collect()).await,
+        "accept" => {
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat accept <pid>"))?;
+            launch::accept_startup(pid, false).await;
+            Ok(())
+        }
         "hub" => setup::hub(std::env::args().nth(2).as_deref()),
         "type" => {
             let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat type <pid> <text>"))?;
