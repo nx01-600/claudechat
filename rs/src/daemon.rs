@@ -502,7 +502,7 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                 };
                 // Connected: the startup questions are over (maybe answered at the PC). Tell
                 // `claudechat start` to stop watching the screen.
-                if let Some((_, _, l)) = state.launches.lock().await.remove(&dir) {
+                if let Some((_, _, l)) = state.launches.lock().await.remove(&dir.to_lowercase()) {
                     let _ = l.send(Msg::Info { text: "connected".into() });
                 }
                 let _ = tx.send(Msg::Assigned { name: name.clone() });
@@ -518,7 +518,12 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
             }
             // `claudechat start` answers the startup questions itself; it waits here for the Hello.
             Msg::Launch { name, dir, prompt } => {
-                state.launches.lock().await.insert(dir.clone(), (name, prompt, tx.clone()));
+                // Keyed by folder, any case. A second start in the same folder takes the slot;
+                // the first stops waiting (shortcut: it then reports nothing if it never links).
+                let dir = dir.to_lowercase();
+                if let Some((_, _, old)) = state.launches.lock().await.insert(dir.clone(), (name, prompt, tx.clone())) {
+                    let _ = old.send(Msg::Info { text: "replaced".into() });
+                }
                 launch_dir = Some(dir);
             }
             // Without Hello: the headless hub's MCP server (share_file), so it goes to Claude Chat.
