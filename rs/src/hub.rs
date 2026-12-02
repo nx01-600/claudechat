@@ -81,6 +81,8 @@ impl Hub {
             .arg("--mcp-config")
             .arg(mcp_config()?)
             .args(["--system-prompt", PROMPT])
+            // It reads no user settings, and a background process should never replace the shared claude binary.
+            .env("DISABLE_AUTOUPDATER", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

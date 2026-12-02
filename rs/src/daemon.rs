@@ -43,10 +43,11 @@ const OFFLINE_GRACE: Duration = Duration::from_secs(30);
 /// (longer than OFFLINE_GRACE, so the last "desconectada" notice still goes out).
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 30_000;
-/// With no successful Matrix sync for this long the daemon exits and the tray starts a fresh one
-/// within 15 s: covers a sync stuck behind a hung handler, which no error would ever report.
+/// With the sync loop silent for this long (no success, no error) the daemon exits and the tray
+/// starts a fresh one within 15 s: covers a sync stuck behind a hung handler. A network outage
+/// keeps failing and retrying, so it never trips this.
 const SYNC_STALL: Duration = Duration::from_secs(10 * 60);
-/// Unix seconds of the last successful sync (a long poll returns at least every 30 s).
+/// Unix seconds of the sync loop's last sign of life (a long poll returns at least every 30 s).
 static LAST_SYNC: AtomicU64 = AtomicU64::new(0);
 /// Set when a sync fails, so the log shows when it came back.
 static SYNC_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -703,6 +704,7 @@ pub async fn run() -> anyhow::Result<()> {
                 .await;
             if let Err(e) = r {
                 SYNC_DOWN.store(true, Ordering::Relaxed);
+                LAST_SYNC.store(unix_now(), Ordering::Relaxed);
                 log(format!("sync stopped: {e}, retrying in 10 s"));
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
@@ -726,7 +728,7 @@ pub async fn run() -> anyhow::Result<()> {
         tokio::select! {
             _ = tick.tick() => {
                 if unix_now().saturating_sub(LAST_SYNC.load(Ordering::Relaxed)) >= SYNC_STALL.as_secs() {
-                    log("no Matrix sync for 10 minutes, exiting so a fresh daemon takes over");
+                    log("Matrix sync silent for 10 minutes, exiting so a fresh daemon takes over");
                     let _ = tokio::time::timeout(Duration::from_secs(5), state.hub.stop()).await;
                     std::process::exit(1);
                 }
