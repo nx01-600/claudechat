@@ -43,6 +43,17 @@ const OFFLINE_GRACE: Duration = Duration::from_secs(30);
 /// (longer than OFFLINE_GRACE, so the last "desconectada" notice still goes out).
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 30_000;
+/// With no successful Matrix sync for this long the daemon exits and the tray starts a fresh one
+/// within 15 s: covers a sync stuck behind a hung handler, which no error would ever report.
+const SYNC_STALL: Duration = Duration::from_secs(10 * 60);
+/// Unix seconds of the last successful sync (a long poll returns at least every 30 s).
+static LAST_SYNC: AtomicU64 = AtomicU64::new(0);
+/// Set when a sync fails, so the log shows when it came back.
+static SYNC_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 /// After a menu was last seen in a session, how long a message made only of menu keys ("2",
 /// "enter", "ab") is held back from Claude even if no menu is open: it was meant for the menu
 /// (typed ahead, or late), and delivering it later would look like the owner wrote it.
@@ -262,9 +273,21 @@ impl State {
         let mut last = None;
         for part in chunks(text, CHUNK) {
             let content = if notice { RoomMessageEventContent::notice_plain(part) } else { RoomMessageEventContent::text_plain(part) };
-            match room.send(content).await {
-                Ok(r) => last = Some(r.response.event_id),
-                Err(e) => log(format!("send failed: {e}")),
+            // The SDK does not retry network failures. One transaction id for every attempt, so
+            // the server drops a repeat whose first try did arrive.
+            let txn = matrix_sdk::ruma::TransactionId::new();
+            for wait in [5, 15, 40, 0] {
+                match room.send(content.clone()).with_transaction_id(txn.clone()).await {
+                    Ok(r) => {
+                        last = Some(r.response.event_id);
+                        break;
+                    }
+                    Err(e) if wait > 0 => {
+                        log(format!("send failed, retrying in {wait} s: {e}"));
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                    Err(e) => log(format!("send failed, message lost: {e}")),
+                }
             }
         }
         last
@@ -669,7 +692,17 @@ pub async fn run() -> anyhow::Result<()> {
             // restart after a failed sync (the PC asleep, the network gone) replay each message
             // since the daemon started.
             let settings = SyncSettings::default().timeout(Duration::from_secs(30));
-            if let Err(e) = sync_client.sync(settings).await {
+            let r = sync_client
+                .sync_with_callback(settings, |_| async {
+                    LAST_SYNC.store(unix_now(), Ordering::Relaxed);
+                    if SYNC_DOWN.swap(false, Ordering::Relaxed) {
+                        log("sync back");
+                    }
+                    matrix_sdk::LoopCtrl::Continue
+                })
+                .await;
+            if let Err(e) = r {
+                SYNC_DOWN.store(true, Ordering::Relaxed);
                 log(format!("sync stopped: {e}, retrying in 10 s"));
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
@@ -688,9 +721,15 @@ pub async fn run() -> anyhow::Result<()> {
     log("daemon ready");
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut empty_since = Some(Instant::now());
+    LAST_SYNC.store(unix_now(), Ordering::Relaxed);
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                if unix_now().saturating_sub(LAST_SYNC.load(Ordering::Relaxed)) >= SYNC_STALL.as_secs() {
+                    log("no Matrix sync for 10 minutes, exiting so a fresh daemon takes over");
+                    let _ = tokio::time::timeout(Duration::from_secs(5), state.hub.stop()).await;
+                    std::process::exit(1);
+                }
                 // Claude Chat follows the tray switch.
                 let on = crate::hub::is_on();
                 let running = state.hub.running().await;
