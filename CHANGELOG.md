@@ -9,6 +9,10 @@
 - Settings in `~/.claudechat/config.env` (KEY=VALUE); environment variables, such as those from wallenv, take precedence.
 - wallenv, Warp and claudeconnect are optional: without Warp, sessions opened from the phone use a console window; the claudeconnect channel is added only if installed.
 - `CLAUDECHAT_HOME` relocates the data folder.
+- Telegram buttons: one per menu option plus arrow/Enter/Esc keys; Allow/Deny on permission prompts.
+- Replies carry the quoted message to Claude (Telegram and Matrix).
+- Phone help (`!ayuda`, `/start`), suggestions for mistyped commands and permission codes, clearer notices.
+- Setup installs ffmpeg and downloads the Whisper model; the release zip ships the Visual C++ runtime DLLs.
 
 ## 0.1.0
 

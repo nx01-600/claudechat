@@ -684,6 +684,8 @@ async fn on_message(state: &Arc<State>, ev: Inbound) {
             return;
         }
     }
+    // The quote goes on after the menu check, so a reply "2" to a menu still picks option 2.
+    let content = crate::chat::with_reply(content, ev.reply_to.as_deref());
     if !state.deliver(&session, content, meta).await {
         let how = if crate::hub::is_on() { "Pídele a Claude Chat que la abra." } else { "Escribe activate en Claude Chat y pídele que la abra." };
         state.post(&room_id, &format!("La sesión {session} no está abierta. {how}"), true).await;
@@ -825,6 +827,7 @@ async fn to_hub(state: &State, room_id: &str, body: String, ev: &Inbound, mut me
             None => body,
         }
     };
+    let text = crate::chat::with_reply(text, ev.reply_to.as_deref());
     for _ in 0..2 {
         if state.hub.send(&text).await.is_ok() {
             return;

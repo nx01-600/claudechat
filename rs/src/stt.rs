@@ -10,13 +10,17 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 const IDLE_UNLOAD: Duration = Duration::from_secs(15 * 60);
 const MODEL_FILE: &str = "ggml-large-v3-turbo-q8_0.bin";
+/// Where `claudechat setup` downloads the model from (whisper.cpp's own model repo).
+pub const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin";
 
-/// claudeTalk's model folder (it downloads the model); CLAUDECHAT_WHISPER_MODEL overrides.
+/// CLAUDECHAT_WHISPER_MODEL, else claudeTalk's copy if there is one (same model, no second
+/// download), else ~/.claudechat/models (where `claudechat setup` downloads it).
 pub fn model_path() -> PathBuf {
     if let Some(p) = std::env::var_os("CLAUDECHAT_WHISPER_MODEL") {
         return p.into();
     }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("claudeTalk").join("models").join(MODEL_FILE)
+    let talk = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("claudeTalk").join("models").join(MODEL_FILE);
+    if talk.is_file() { talk } else { crate::paths::home().join("models").join(MODEL_FILE) }
 }
 
 /// whisper.cpp's index of the first discrete GPU: on a hybrid laptop the iGPU comes first in
@@ -69,7 +73,7 @@ impl Stt {
         let mut g = self.0.lock().unwrap();
         if g.ctx.is_none() {
             let path = model_path();
-            anyhow::ensure!(path.is_file(), "no Whisper model at {} (claudeTalk downloads it; or set CLAUDECHAT_WHISPER_MODEL to a ggml model file)", path.display());
+            anyhow::ensure!(path.is_file(), "no Whisper model at {} (run `claudechat setup` to download it)", path.display());
             let device = pick_gpu();
             let load = |gpu: bool| {
                 let mut p = WhisperContextParameters::default();

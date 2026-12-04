@@ -10,6 +10,10 @@ Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item "$target\release\claudechat.exe", "$target\release\claudechat-tray.exe" $stage
 Copy-Item "$root\README.md", "$root\LICENSE", "$root\NOTICE" $stage
+# Visual C++ runtime, app-local, so the exe starts on PCs without the redistributable.
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+$crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+Copy-Item "$($crt.FullName)\msvcp140.dll", "$($crt.FullName)\vcruntime140.dll", "$($crt.FullName)\vcruntime140_1.dll" $stage
 $zip = Join-Path $root 'dist\claudechat-windows-x64.zip'
 Remove-Item -Force $zip -ErrorAction SilentlyContinue
 Compress-Archive -Path "$stage\*" -DestinationPath $zip

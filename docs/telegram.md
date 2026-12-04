@@ -34,7 +34,9 @@ Only messages from `TELEGRAM_OWNER_ID` in that chat are read.
 
 - Files you send to the bot: up to 20 MB (Telegram Bot API download limit).
 - Files the bot sends: up to 50 MB; larger ones go through Google Drive if rclone is set up.
-- Voice notes are transcribed on the PC; see the README for ffmpeg and the Whisper model.
+- Voice notes are transcribed on the PC; setup installs ffmpeg and downloads the Whisper model.
+- Menus and permission prompts come with buttons: tap one instead of typing.
+- Reply to any message and Claude gets the quoted text with your answer.
 
 ## Problems
 

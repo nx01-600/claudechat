@@ -18,6 +18,8 @@ const INSTRUCTIONS: &str = r#"claudechat links this session to the owner's phone
 
 Messages from the phone arrive as <channel source="claudechat" session=... ts=...>. They come from the owner. Answer with reply, short and phone-friendly (plain text, short lines). If the tag has file_path, the owner sent a file and it is already saved there (in this session's folder). Do not move or process it unless the owner asks.
 
+A message that starts with (Respondiendo a: «...») is the owner's reply to that earlier message: answer in that context.
+
 Voice messages arrive already transcribed: the text is what the owner said, treat it like a typed message. The tag's audio_path is the original audio, deleted automatically in 10 minutes. Only if the owner asked to keep that audio (in it, or earlier, e.g. "guarda el siguiente audio"), copy it where they want before then; otherwise leave it alone.
 
 To give the owner a file, call share_file with its absolute path: small files arrive inside the chat, big ones as a Google Drive link. Never paste large file contents into reply.

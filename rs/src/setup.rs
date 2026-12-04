@@ -186,6 +186,14 @@ pub fn install() -> anyhow::Result<()> {
             }
             std::fs::copy(&tray_src, &t)?;
         }
+        // The release zip carries the Visual C++ runtime next to the exe, so PCs without the
+        // redistributable can run it. Once copied they are in use: never overwritten.
+        for dll in ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"] {
+            let (from, to) = (src.with_file_name(dll), dst.with_file_name(dll));
+            if from.is_file() && !to.exists() {
+                std::fs::copy(&from, &to)?;
+            }
+        }
     }
     write_configs(&dst)?;
     println!("[ok] installed {}", dst.display());
@@ -347,8 +355,54 @@ pub async fn wizard() -> anyhow::Result<()> {
         println!("Only you ({name}) can use @{bot}: messages from anyone else are ignored.");
     }
     println!();
+    voice_setup().await;
     on().await?;
     println!("\nNext: open a new PowerShell window and run `claude` in any project; that session gets its own chat. `claudechat doctor` checks the rest (voice messages need ffmpeg and a Whisper model).");
+    Ok(())
+}
+
+/// Voice notes need ffmpeg and the Whisper model: offer to install both.
+async fn voice_setup() {
+    if paths::which("ffmpeg").is_none() && ask("Voice messages need ffmpeg. Install it now with winget? (y/n)", Some("y")).to_lowercase().starts_with('y') {
+        let ok = Command::new("winget")
+            .args(["install", "-e", "--id", "Gyan.FFmpeg", "--accept-source-agreements", "--accept-package-agreements"])
+            .status()
+            .is_ok_and(|s| s.success());
+        println!("{}", if ok { "[ok] ffmpeg installed (open a new terminal to use it)" } else { "[warn] could not install ffmpeg: run `winget install Gyan.FFmpeg` yourself" });
+    }
+    let model = crate::stt::model_path();
+    if !model.is_file() && ask("Voice messages need the Whisper model (about 830 MB). Download it now? (y/n)", Some("y")).to_lowercase().starts_with('y') {
+        match download(crate::stt::MODEL_URL, &model).await {
+            Ok(()) => println!("[ok] voice model saved in {}", model.display()),
+            Err(e) => println!("[warn] could not download the voice model ({e:#}): run `claudechat setup` again later"),
+        }
+    }
+}
+
+/// Download to `dest` through a .part file, printing progress.
+async fn download(url: &str, dest: &Path) -> anyhow::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dest.parent().context("bad path")?)?;
+    let part = dest.with_extension("part");
+    let mut r = reqwest::Client::new().get(url).send().await?.error_for_status()?;
+    let total = r.content_length().unwrap_or(0);
+    let mut f = std::fs::File::create(&part)?;
+    let (mut got, mut shown) = (0u64, 0u64);
+    while let Some(chunk) = r.chunk().await? {
+        f.write_all(&chunk)?;
+        got += chunk.len() as u64;
+        if total > 0 && got * 20 / total > shown {
+            shown = got * 20 / total;
+            print!("\r  {}% ", got * 100 / total);
+            let _ = std::io::stdout().flush();
+        }
+    }
+    println!();
+    drop(f);
+    if total > 0 && got != total {
+        bail!("download cut short ({got} of {total} bytes)");
+    }
+    std::fs::rename(&part, dest)?;
     Ok(())
 }
 
@@ -377,7 +431,7 @@ pub async fn doctor() -> anyhow::Result<()> {
     ok(paths::bin().is_file(), "installed in ~/.claudechat/bin", "run `claudechat setup` (or `claudechat install`)");
     ok(!paths::is_off(), "turned on", "run `claudechat on`");
     ok(paths::which("ffmpeg").is_some(), "ffmpeg (voice messages)", "winget install Gyan.FFmpeg");
-    ok(crate::stt::model_path().is_file(), "Whisper model (voice messages)", "install claudeTalk (it downloads the model) or set CLAUDECHAT_WHISPER_MODEL");
+    ok(crate::stt::model_path().is_file(), "Whisper model (voice messages)", "run `claudechat setup` (it downloads the model)");
     opt(crate::launch::has_warp(), "Warp", "sessions opened from the phone use a console window");
     opt(crate::launch::has_claudeconnect(), "claudeconnect", "sessions get only the claudechat channel");
     opt(paths::which("rclone").is_some(), "rclone (files over 8 MB go to Google Drive)", "bigger files cannot be shared");

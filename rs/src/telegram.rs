@@ -174,7 +174,28 @@ pub fn to_inbound(update: &Value, owner: i64, chat: i64, sent: &VecDeque<(i64, S
     } else {
         return None;
     };
-    Some(Inbound { room, id: format!("{chat}:{id}"), ts: m["date"].as_u64().unwrap_or(0), body, kind, file })
+    // In a topic every message points at the topic's first (service) message: not a reply.
+    let r = &m["reply_to_message"];
+    let real_reply = r.is_object() && r["forum_topic_created"].is_null() && r["message_id"].as_i64() != thread;
+    let reply_to = real_reply
+        .then(|| m["quote"]["text"].as_str().or(r["text"].as_str()).or(r["caption"].as_str()).map(str::to_string))
+        .flatten();
+    Some(Inbound { room, id: format!("{chat}:{id}"), ts: m["date"].as_u64().unwrap_or(0), body, kind, file, reply_to })
+}
+
+/// A button the owner tapped: its data arrives like a typed message in that message's room.
+pub fn tapped(update: &Value, owner: i64, chat: i64, sent: &VecDeque<(i64, String)>) -> Option<Inbound> {
+    let q = &update["callback_query"];
+    let m = &q["message"];
+    if q["from"]["id"].as_i64() != Some(owner) || m["chat"]["id"].as_i64() != Some(chat) {
+        return None;
+    }
+    let mid = m["message_id"].as_i64();
+    let room = sent.iter().rev().find(|(id, _)| Some(*id) == mid).map(|(_, r)| r.clone()).or_else(|| {
+        let t = if m["is_topic_message"].as_bool() == Some(true) { m["message_thread_id"].as_i64() } else { None };
+        Some(t.map_or_else(|| chat.to_string(), |t| format!("{chat}/{t}")))
+    })?;
+    Some(Inbound { room, id: format!("cb:{}", q["id"].as_str()?), ts: unix_now(), body: q["data"].as_str()?.to_string(), kind: Kind::Text, file: None, reply_to: None })
 }
 
 impl Telegram {
@@ -208,7 +229,7 @@ impl Telegram {
         tokio::spawn(async move {
             let mut down = false;
             loop {
-                let r = poll_api.call("getUpdates", json!({"offset": offset, "timeout": 30, "allowed_updates": ["message"]})).await;
+                let r = poll_api.call("getUpdates", json!({"offset": offset, "timeout": 30, "allowed_updates": ["message", "callback_query"]})).await;
                 LAST_SYNC.store(unix_now(), Ordering::Relaxed);
                 match r {
                     Ok(v) => {
@@ -219,8 +240,12 @@ impl Telegram {
                             if let Some(id) = u["update_id"].as_i64() {
                                 offset = offset.max(id + 1);
                             }
+                            if let Some(q) = u["callback_query"]["id"].as_str() {
+                                // Stops the button's spinner on the phone.
+                                let _ = poll_api.call("answerCallbackQuery", json!({"callback_query_id": q})).await;
+                            }
                             let sent = poll_sent.lock().await;
-                            if let Some(m) = to_inbound(u, owner, chat, &sent) {
+                            if let Some(m) = to_inbound(u, owner, chat, &sent).or_else(|| tapped(u, owner, chat, &sent)) {
                                 let _ = tx.send(m);
                             }
                         }
@@ -300,10 +325,17 @@ impl Telegram {
             Some(name) => format!("[{name}] {text}"),
             None => text.to_string(),
         };
-        for part in chunks(&text, CHUNK) {
+        let parts = chunks(&text, CHUNK);
+        let last = parts.len().saturating_sub(1);
+        for (i, part) in parts.into_iter().enumerate() {
             let mut body = json!({"chat_id": p.chat, "text": part, "disable_notification": notice});
             if let Some(t) = p.thread {
                 body["message_thread_id"] = json!(t);
+            }
+            let rows = crate::chat::buttons(&text);
+            if i == last && !rows.is_empty() {
+                let kb: Vec<Vec<Value>> = rows.iter().map(|r| r.iter().map(|(l, d)| json!({"text": l, "callback_data": d})).collect()).collect();
+                body["reply_markup"] = json!({"inline_keyboard": kb});
             }
             let id = self.send("sendMessage", body).await;
             self.remember(id, room).await;
@@ -382,6 +414,17 @@ mod tests {
     }
 
     #[test]
+    fn button_taps() {
+        let mut sent = VecDeque::new();
+        sent.push_back((100, "42/7".to_string()));
+        let u = json!({"update_id": 2, "callback_query": {"id": "q1", "from": {"id": 42}, "data": "2", "message": {"message_id": 100, "chat": {"id": 42}}}});
+        let i = tapped(&u, 42, 42, &sent).unwrap();
+        assert_eq!((i.room.as_str(), i.body.as_str(), i.kind), ("42/7", "2", Kind::Text));
+        let stranger = json!({"update_id": 3, "callback_query": {"id": "q2", "from": {"id": 9}, "data": "y abcde", "message": {"message_id": 100, "chat": {"id": 42}}}});
+        assert!(tapped(&stranger, 42, 42, &sent).is_none());
+    }
+
+    #[test]
     fn rooms_round_trip() {
         assert_eq!(parse_room("123"), Some(Place { chat: 123, thread: None, tag: None }));
         assert_eq!(parse_room("-100/7"), Some(Place { chat: -100, thread: Some(7), tag: None }));
@@ -416,6 +459,16 @@ mod tests {
         r["reply_to_message"] = json!({"message_id": 100});
         r["message_thread_id"] = json!(100);
         assert_eq!(to_inbound(&upd(r), 42, 42, &sent).unwrap().room, "42#okun", "reply routes to the session");
+        let mut q = base.clone();
+        q["text"] = json!("sí");
+        q["reply_to_message"] = json!({"message_id": 5, "text": "¿lo borro?"});
+        assert_eq!(to_inbound(&upd(q), 42, 42, &sent).unwrap().reply_to.as_deref(), Some("¿lo borro?"));
+        let mut root = base.clone();
+        root["text"] = json!("x");
+        root["is_topic_message"] = json!(true);
+        root["message_thread_id"] = json!(7);
+        root["reply_to_message"] = json!({"message_id": 7, "forum_topic_created": {"name": "t"}});
+        assert_eq!(to_inbound(&upd(root), 42, 42, &sent).unwrap().reply_to, None, "topic root is not a reply");
         let mut v = base.clone();
         v["voice"] = json!({"file_id": "F", "duration": 3});
         let i = to_inbound(&upd(v), 42, 42, &sent).unwrap();

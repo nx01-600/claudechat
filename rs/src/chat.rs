@@ -59,6 +59,19 @@ pub struct Inbound {
     pub body: String,
     pub kind: Kind,
     pub file: Option<Attachment>,
+    /// The text of the message the owner replied to (quoted), if this is a reply.
+    pub reply_to: Option<String>,
+}
+
+/// "(Respondiendo a: «...»)" before a reply, so Claude knows which message it answers.
+pub fn with_reply(body: String, reply_to: Option<&str>) -> String {
+    match reply_to.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            let q: String = q.chars().take(400).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("(Respondiendo a: «{q}»)\n{body}")
+        }
+        None => body,
+    }
 }
 
 /// "telegram" or "matrix": CLAUDECHAT_TRANSPORT, else Telegram when its bot token is set.
@@ -108,6 +121,34 @@ pub fn chunks(text: &str, max: usize) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Tap targets for a message, as rows of (label, what tapping it sends). Apps with buttons
+/// (Telegram) show them; the others keep the text, which already says what to answer.
+/// Menus get one button per numbered option plus the arrow keys; permission requests get
+/// allow/deny.
+pub fn buttons(text: &str) -> Vec<Vec<(String, String)>> {
+    if let Some(rest) = text.strip_prefix("Permiso pedido (") {
+        if let Some(id) = rest.split(')').next().filter(|id| id.len() == 5) {
+            return vec![vec![("Permitir".into(), format!("y {id}")), ("Negar".into(), format!("n {id}"))]];
+        }
+    }
+    if !text.starts_with("Menú abierto") {
+        return vec![];
+    }
+    let mut rows: Vec<Vec<(String, String)>> = vec![];
+    for line in text.lines() {
+        let l = line.trim_start_matches(['→', ' ']);
+        let digits: String = l.chars().take_while(char::is_ascii_digit).collect();
+        let Some(label) = l.get(digits.len()..).and_then(|r| r.strip_prefix(". ")) else { continue };
+        if digits.is_empty() || rows.len() >= 12 {
+            continue;
+        }
+        let label: String = label.split("  ").next().unwrap_or(label).chars().take(40).collect();
+        rows.push(vec![(format!("{digits}. {}", label.trim()), digits)]);
+    }
+    rows.push(["↑", "↓", "Enter", "Esc"].iter().zip(["ar", "ab", "enter", "esc"]).map(|(l, d)| (l.to_string(), d.to_string())).collect());
+    rows
 }
 
 pub enum Chat {
@@ -188,6 +229,26 @@ pub fn mime_for(file: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::chunks;
+
+    #[test]
+    fn menu_and_permission_buttons() {
+        let m = "Menú abierto (→ es donde está el cursor):\nSelect model\n    1. Default (recommended)  Opus 5.5 · Best\n→ 2. Opus 5.5 √  For complex\n    · ▸  More models\n\nResponde con el número";
+        let b = super::buttons(m);
+        assert_eq!(b[0], vec![("1. Default (recommended)".to_string(), "1".to_string())]);
+        assert_eq!(b[1], vec![("2. Opus 5.5 √".to_string(), "2".to_string())]);
+        assert_eq!(b.len(), 3, "two options plus the keys row");
+        assert_eq!(b[2][3], ("Esc".to_string(), "esc".to_string()));
+        let p = super::buttons("Permiso pedido (abcde)\nBash: ls\nls\nResponde: y abcde  o  n abcde");
+        assert_eq!(p, vec![vec![("Permitir".to_string(), "y abcde".to_string()), ("Negar".to_string(), "n abcde".to_string())]]);
+        assert!(super::buttons("hola").is_empty());
+    }
+
+    #[test]
+    fn replies_are_quoted() {
+        assert_eq!(super::with_reply("sí".into(), Some("¿borro\nesto?")), "(Respondiendo a: «¿borro esto?»)\nsí");
+        assert_eq!(super::with_reply("hola".into(), None), "hola");
+        assert_eq!(super::with_reply("hola".into(), Some("  ")), "hola");
+    }
 
     #[test]
     fn chunking() {

@@ -229,6 +229,10 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(h): C
         MessageType::Video(c) => (Kind::File, Some(Attachment { name: c.filename().to_string(), src: Src::Matrix(c.source.clone()) })),
         _ => (Kind::Other, None),
     };
+    let reply_to = match &ev.content.relates_to {
+        Some(Relation::Reply(r)) => replied_text(&room, &r.in_reply_to.event_id).await,
+        _ => None,
+    };
     let _ = h.tx.send(Inbound {
         room: room.room_id().to_string(),
         id: ev.event_id.to_string(),
@@ -236,5 +240,13 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(h): C
         body: ev.content.body().to_string(),
         kind,
         file,
+        reply_to,
     });
+}
+
+/// The body of the event the owner replied to (decrypted), if it can be loaded.
+async fn replied_text(room: &Room, id: &matrix_sdk::ruma::EventId) -> Option<String> {
+    let ev = room.load_or_fetch_event(id, None).await.ok()?;
+    let content = ev.raw().get_field::<serde_json::Value>("content").ok()??;
+    content["body"].as_str().map(str::to_string)
 }

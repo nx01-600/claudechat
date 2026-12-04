@@ -21,16 +21,18 @@ claudechat links Claude Code on your PC to a chat app you own: one general chat 
 
 - **Claude Chat**: a small background Claude Code (Sonnet, no window) for quick questions, the state of Claude Code, and opening or closing sessions ("open a new session in `C:\...\project`", "continue the last one", "close okun", "what sessions are there?"). Turn it on or off from the tray icon.
 - **One chat per session**: Telegram uses a topic per session in your private chat with the bot (without topics, sessions share the chat with a `[name]` prefix and you answer by replying to a message). Matrix uses one encrypted room per session.
-- **Permission prompts** answered from the phone: `y <code>` / `n <code>`.
+- **Permission prompts** answered from the phone: `y <code>` / `n <code>`, or the Allow / Deny buttons on Telegram.
+- **Buttons on Telegram**: Claude Code menus arrive with one button per option plus arrow, Enter and Esc keys. Element X has no bot buttons, so there you answer with the number or keys.
+- **Replies keep their context**: when you reply to a message, Claude receives the quoted text with your answer.
 - **Slash commands**: a message starting with `/` is typed into the session terminal. Menus (`/model`, `/config`) arrive numbered; answer with the number or keys (`ab ab enter`). `!pantalla` shows the terminal.
 - **Phone commands**: `!ayuda` (or `/start`, `ayuda`) lists everything; `!pantalla` shows the end of the session terminal; `activate` / `deactivate` in Claude Chat turn it on or off. A mistyped command gets a suggestion ("¿Quisiste decir !pantalla?") instead of reaching Claude, and a permission answer with a wrong code lists the pending ones. In the Claude Chat room only `/clear` (or `/new`) works: it starts a new conversation.
-- **Voice notes** transcribed locally with Whisper (GPU through Vulkan) and delivered to Claude as text.
+- **Voice notes** transcribed locally with Whisper (GPU through Vulkan) and delivered to Claude as text. `claudechat setup` installs ffmpeg and downloads the model (about 830 MB) if they are missing.
 - **Files both ways**: small files inside the chat, bigger ones through Google Drive.
 - **Phone-opened sessions** start `claude --dangerously-skip-permissions` in Warp, or in a console window if Warp is missing, and accept Claude Code's startup questions.
 
 ## Quick start
 
-Requirements: Windows 10/11 x64, Claude Code, and a GPU driver with Vulkan (`vulkan-1.dll`, shipped with NVIDIA, AMD and Intel drivers).
+Requirements: Windows 10/11 x64, Claude Code, and a GPU driver with Vulkan (`vulkan-1.dll`, shipped with NVIDIA, AMD and Intel drivers). The zip carries the Visual C++ runtime DLLs, so nothing else needs installing.
 
 1. Download `claudechat-windows-x64.zip` from the Releases page of `nx01-600/claudechat` (private repo), or run `gh release download -R nx01-600/claudechat`.
 2. Extract it.
@@ -112,7 +114,7 @@ flowchart LR
 | `CLAUDECHAT_WHISPER_MODEL` | Path to a ggml Whisper model |
 | `CLAUDECHAT_HOME` | Data folder (default `~/.claudechat`) |
 
-Optional extras: Warp; claudeconnect (cross-PC session messaging, its channel is added only if installed); an rclone remote named `gdrive` for files over 8 MB; ffmpeg plus a Whisper model for voice (claudeTalk's `ggml-large-v3-turbo-q8_0.bin` in `%LOCALAPPDATA%\claudeTalk\models`, or `CLAUDECHAT_WHISPER_MODEL`).
+Optional extras: Warp; claudeconnect (cross-PC session messaging, its channel is added only if installed); an rclone remote named `gdrive` for files over 8 MB; Voice notes need ffmpeg and the Whisper model `ggml-large-v3-turbo-q8_0.bin`; `claudechat setup` installs both (the model goes to `~/.claudechat/models`; claudeTalk's copy is reused if present; `CLAUDECHAT_WHISPER_MODEL` points elsewhere).
 
 ## Security
 
