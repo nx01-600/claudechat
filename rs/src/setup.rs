@@ -195,6 +195,11 @@ pub fn install() -> anyhow::Result<()> {
             }
         }
     }
+    // A zip from the browser marks its files as downloaded; copies keep the mark, and the tray
+    // shortcut would then show a SmartScreen warning. Drop it from our own copies.
+    for f in std::fs::read_dir(dst.parent().unwrap()).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_file(format!("{}:Zone.Identifier", f.path().display()));
+    }
     write_configs(&dst)?;
     println!("[ok] installed {}", dst.display());
     if let Err(e) = tray_setup() {
@@ -256,8 +261,16 @@ pub fn hub(arg: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Restricted / AllSigned policies skip the profile, so `claude` would start without the channel.
+fn profiles_can_run() -> bool {
+    !matches!(powershell("Get-ExecutionPolicy").as_deref(), Ok("Restricted") | Ok("AllSigned"))
+}
+
 pub async fn on() -> anyhow::Result<()> {
     install()?;
+    if !profiles_can_run() {
+        println!("[warn] PowerShell does not run profiles on this PC, so `claude` would start without the phone channel. Fix: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned");
+    }
     // Older versions started at Windows login; the daemon now follows the sessions instead.
     let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]).output();
     let _ = std::fs::remove_file(paths::off_file());
@@ -430,6 +443,7 @@ pub async fn doctor() -> anyhow::Result<()> {
     }
     ok(paths::bin().is_file(), "installed in ~/.claudechat/bin", "run `claudechat setup` (or `claudechat install`)");
     ok(!paths::is_off(), "turned on", "run `claudechat on`");
+    ok(profiles_can_run(), "PowerShell runs your profile (adds the channel to `claude`)", "run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` in PowerShell");
     ok(paths::which("ffmpeg").is_some(), "ffmpeg (voice messages)", "winget install Gyan.FFmpeg");
     ok(crate::stt::model_path().is_file(), "Whisper model (voice messages)", "run `claudechat setup` (it downloads the model)");
     opt(crate::launch::has_warp(), "Warp", "sessions opened from the phone use a console window");

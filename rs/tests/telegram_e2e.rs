@@ -134,6 +134,43 @@ fn rand_id() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as i64
 }
 
+/// `claudechat setup` finds the owner from their first message; answering "n" to "Is that
+/// you?" stops before anything is written or installed.
+#[tokio::test]
+async fn setup_finds_the_owner() {
+    let shared: Shared = Default::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sh = shared.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            tokio::spawn(serve(s, sh.clone()));
+        }
+    });
+    let mut first = msg(OWNER, "/start", None);
+    first["from"]["first_name"] = json!("Ana");
+    push(&shared, first).await;
+
+    let home = std::env::temp_dir().join(format!("claudechat-setup-{}", std::process::id()));
+    let mut setup = Command::new(env!("CARGO_BIN_EXE_claudechat"));
+    setup
+        .arg("setup")
+        .env("CLAUDECHAT_HOME", &home)
+        .env("TELEGRAM_API_URL", format!("http://127.0.0.1:{port}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = setup.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"1\nTEST:TOKEN\nn\n").await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await.expect("setup hung").unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Message received from: Ana") && text.contains(&format!("(id {OWNER})")), "{text}");
+    assert!(!out.status.success(), "answering n must stop setup");
+    assert!(!home.join("config.env").exists(), "nothing saved before the owner is confirmed");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[tokio::test]
 async fn telegram_daemon_and_session() {
     let shared: Shared = Default::default();

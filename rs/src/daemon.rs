@@ -449,6 +449,7 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
     }
     if let Some((id, name)) = me {
         state.sessions.lock().await.retain(|s| s.id != id);
+        state.perms.lock().await.retain(|_, s| *s != name);
         state.leaving.lock().await.insert(name.clone());
         let st = state.clone();
         tokio::spawn(async move {
@@ -593,7 +594,12 @@ async fn on_message(state: &Arc<State>, ev: Inbound) {
         let rooms = state.rooms.lock().await;
         match rooms.iter().find(|(_, id)| **id == room_id) {
             Some((k, _)) => k.clone(),
-            None => return,
+            None => {
+                drop(rooms);
+                log(format!("message in unknown room {room_id}"));
+                state.post(&room_id, "Este chat no está ligado a ninguna sesión. Escribe en Claude Chat o en el chat de una sesión abierta.", true).await;
+                return;
+            }
         }
     };
 
@@ -602,10 +608,14 @@ async fn on_message(state: &Arc<State>, ev: Inbound) {
         state.post(&room_id, &t, true).await;
         return;
     }
-    if ev.kind == Kind::Text && crate::router::looks_like_verdict(&body) && !state.perms.lock().await.is_empty() {
-        let t = format!("No entendí «{}» como respuesta a un permiso.{}", body.trim(), state.pending_hint().await);
-        state.post(&room_id, &t, true).await;
-        return;
+    if ev.kind == Kind::Text {
+        let mine: Vec<String> = state.perms.lock().await.iter().filter(|(_, s)| **s == session).map(|(id, _)| id.clone()).collect();
+        let refs: Vec<&str> = mine.iter().map(String::as_str).collect();
+        if let Some(code) = crate::router::verdict_typo(&body, &refs) {
+            let t = format!("No hay ningún permiso con ese código. ¿Querías decir {code}? Responde y {code} o n {code}.");
+            state.post(&room_id, &t, true).await;
+            return;
+        }
     }
     if ev.kind == Kind::Text && crate::router::is_help(&body) {
         state.post(&room_id, crate::router::PHONE_HELP, true).await;

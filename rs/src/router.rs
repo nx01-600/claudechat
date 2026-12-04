@@ -13,10 +13,14 @@ pub fn parse_verdict(text: &str) -> Option<(String, bool)> {
     valid.then_some((id, allow))
 }
 
-/// "si abcd", "n 123": a yes/no word plus one token that is not a valid request id.
-pub fn looks_like_verdict(text: &str) -> bool {
+/// "y abcdf" when "abcde" is pending: a yes/no word plus a near miss of a pending code.
+/// Ordinary replies ("y ahora", "no sé") never match, since they are not close to a code.
+pub fn verdict_typo<'a>(text: &str, pending: &[&'a str]) -> Option<&'a str> {
     let mut it = text.split_whitespace();
-    matches!((it.next().map(yes_no), it.next(), it.next()), (Some(Some(_)), Some(_), None)) && parse_verdict(text).is_none()
+    let (Some(w), Some(code), None) = (it.next(), it.next(), it.next()) else { return None };
+    yes_no(w)?;
+    let code = code.to_lowercase();
+    pending.iter().copied().filter(|p| *p != code).find(|p| edit_distance(&code, p) <= 2 && code.len().abs_diff(p.len()) <= 1)
 }
 
 /// A bare yes or no ("si", "Sí.", "no").
@@ -187,8 +191,11 @@ mod tests {
         assert_eq!(yes_no("Sí."), Some(true));
         assert_eq!(yes_no("no"), Some(false));
         assert_eq!(yes_no("hola"), None);
-        assert!(looks_like_verdict("y abcd"));
-        assert!(!looks_like_verdict("y abcde"));
-        assert!(!looks_like_verdict("si claro que si"));
+        assert_eq!(verdict_typo("y abcdf", &["abcde"]), Some("abcde"));
+        assert_eq!(verdict_typo("si abcd", &["abcde"]), Some("abcde"));
+        assert_eq!(verdict_typo("y ahora", &["abcde"]), None);
+        assert_eq!(verdict_typo("no sé", &["abcde"]), None);
+        assert_eq!(verdict_typo("ok gracias", &["abcde"]), None);
+        assert_eq!(verdict_typo("y abcdf", &[]), None);
     }
 }

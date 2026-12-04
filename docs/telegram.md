@@ -16,7 +16,7 @@ Telegram bot chats are not end-to-end encrypted. If that matters, use [Matrix / 
 
 ## Topics
 
-If your chat with the bot has topics, each session appears as its own topic and Claude Chat stays in the main chat. To enable topics for a private chat, turn on topic mode for the bot in BotFather (Bot Settings) if it is offered for your bot.
+Each session appears as its own topic and Claude Chat stays in the main chat. claudechat turns topics on for your private chat with the bot by itself when it starts; you do not need to change anything in BotFather.
 
 If topics are unavailable, all sessions share the main chat. Each session message starts with `[name]`. Reply to one of its messages to answer that session.
 
@@ -33,7 +33,7 @@ Only messages from `TELEGRAM_OWNER_ID` in that chat are read.
 ## Limits
 
 - Files you send to the bot: up to 20 MB (Telegram Bot API download limit).
-- Files the bot sends: up to 50 MB; larger ones go through Google Drive if rclone is set up.
+- Files the bot sends: up to 8 MB arrive inside the chat; bigger ones go through Google Drive if rclone is set up.
 - Voice notes are transcribed on the PC; setup installs ffmpeg and downloads the Whisper model.
 - Menus and permission prompts come with buttons: tap one instead of typing.
 - Reply to any message and Claude gets the quoted text with your answer.

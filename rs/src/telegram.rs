@@ -133,6 +133,8 @@ pub struct Telegram {
     flat: Mutex<bool>,
     /// message id the bot sent -> room, for replies in the main chat (newest last).
     sent: Arc<Mutex<VecDeque<(i64, String)>>>,
+    /// session name -> topic room, as handed out by `room`.
+    topics: Mutex<Vec<(String, String)>>,
 }
 
 /// The owner's message as an Inbound, or None if it is not for us. `sent` maps the bot's own
@@ -258,7 +260,7 @@ impl Telegram {
                 }
             }
         });
-        Ok(Telegram { api, chat, me, flat: Mutex::new(false), sent })
+        Ok(Telegram { api, chat, me, flat: Mutex::new(false), sent, topics: Default::default() })
     }
 
     pub fn me(&self) -> String {
@@ -270,6 +272,7 @@ impl Telegram {
             return Ok(self.chat.to_string());
         }
         if let Some(k) = known.filter(|k| parse_room(k).is_some_and(|p| p.chat == self.chat)) {
+            self.note_topic(key, k).await;
             return Ok(k.to_string());
         }
         if !*self.flat.lock().await {
@@ -277,7 +280,9 @@ impl Telegram {
                 Ok(t) => {
                     if let Some(id) = t["message_thread_id"].as_i64() {
                         log(format!("created topic {} ({id})", crate::chat::title(key)));
-                        return Ok(format!("{}/{id}", self.chat));
+                        let room = format!("{}/{id}", self.chat);
+                        self.note_topic(key, &room).await;
+                        return Ok(room);
                     }
                 }
                 Err(e) if e.network => return Err(e.into()),
@@ -290,23 +295,32 @@ impl Telegram {
         Ok(format!("{}#{key}", self.chat))
     }
 
-    /// One message with retries; Some(message id) once sent.
-    async fn send(&self, method: &str, body: Value) -> Option<i64> {
-        for attempt in 0..4 {
+    async fn note_topic(&self, key: &str, room: &str) {
+        let mut t = self.topics.lock().await;
+        t.retain(|(k, _)| k != key);
+        t.push((key.to_string(), room.to_string()));
+    }
+
+    /// One message with retries for network trouble and rate limits.
+    async fn send(&self, method: &str, body: Value) -> Result<Option<i64>, ApiError> {
+        let mut attempt = 0;
+        loop {
             match self.api.call(method, body.clone()).await {
-                Ok(m) => return m["message_id"].as_i64(),
+                Ok(m) => return Ok(m["message_id"].as_i64()),
                 Err(e) if attempt < 3 && (e.network || e.retry_after.is_some()) => {
                     let wait = e.retry_after.unwrap_or([5, 15, 40][attempt]);
                     log(format!("send failed, retrying in {wait} s: {e}"));
                     tokio::time::sleep(Duration::from_secs(wait)).await;
+                    attempt += 1;
                 }
-                Err(e) => {
-                    log(format!("send failed, message lost: {e}"));
-                    return None;
-                }
+                Err(e) => return Err(e),
             }
         }
-        None
+    }
+
+    /// The session a topic belongs to, from its title (for tagging fallbacks).
+    async fn rooms_name(&self, room: &str) -> String {
+        self.topics.lock().await.iter().find(|(_, r)| r == room).map(|(k, _)| k.clone()).unwrap_or_else(|| "sesión".into())
     }
 
     async fn remember(&self, id: Option<i64>, room: &str) {
@@ -321,6 +335,7 @@ impl Telegram {
 
     pub async fn post(&self, room: &str, text: &str, notice: bool) {
         let Some(p) = parse_room(room) else { return };
+        let rows = crate::chat::buttons(text);
         let text = match &p.tag {
             Some(name) => format!("[{name}] {text}"),
             None => text.to_string(),
@@ -332,12 +347,28 @@ impl Telegram {
             if let Some(t) = p.thread {
                 body["message_thread_id"] = json!(t);
             }
-            let rows = crate::chat::buttons(&text);
             if i == last && !rows.is_empty() {
                 let kb: Vec<Vec<Value>> = rows.iter().map(|r| r.iter().map(|(l, d)| json!({"text": l, "callback_data": d})).collect()).collect();
                 body["reply_markup"] = json!({"inline_keyboard": kb});
             }
-            let id = self.send("sendMessage", body).await;
+            let id = match self.send("sendMessage", body.clone()).await {
+                Ok(id) => id,
+                // The topic is gone or closed: the main chat, tagged, rather than nothing.
+                Err(e) if p.thread.is_some() && !e.network => {
+                    log(format!("topic send failed ({e}), using the main chat"));
+                    let tag = self.rooms_name(room).await;
+                    body.as_object_mut().map(|o| o.remove("message_thread_id"));
+                    body["text"] = json!(format!("[{tag}] {}", body["text"].as_str().unwrap_or_default()));
+                    self.send("sendMessage", body).await.unwrap_or_else(|e| {
+                        log(format!("send failed, message lost: {e}"));
+                        None
+                    })
+                }
+                Err(e) => {
+                    log(format!("send failed, message lost: {e}"));
+                    None
+                }
+            };
             self.remember(id, room).await;
         }
     }
