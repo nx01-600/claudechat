@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use crate::ipc::{self, Msg};
 use crate::{drive, paths};
 
-const INSTRUCTIONS: &str = r#"claudechat links this session to the owner's phone (Element X, Matrix). The owner reads the phone, not this terminal: anything they should see must go through the reply tool.
+const INSTRUCTIONS: &str = r#"claudechat links this session to the owner's phone (a Telegram or Element X chat). The owner reads the phone, not this terminal: anything they should see must go through the reply tool.
 
 Messages from the phone arrive as <channel source="claudechat" session=... ts=...>. They come from the owner. Answer with reply, short and phone-friendly (plain text, short lines). If the tag has file_path, the owner sent a file and it is already saved there (in this session's folder). Do not move or process it unless the owner asks.
 
@@ -283,7 +283,7 @@ async fn call(link: &Link, name: &str, args: &Value) -> anyhow::Result<String> {
         "open_session" if is_hub() => {
             let path = PathBuf::from(args["path"].as_str().unwrap_or_default());
             let extra = crate::launch::mode_args(args["mode"].as_str().unwrap_or("new"), args["session_id"].as_str())?;
-            let place = if args["terminal"].as_str() == Some("console") {
+            let place = if args["terminal"].as_str() == Some("console") || !crate::launch::has_warp() {
                 crate::launch::open_console(&path, &extra)?;
                 "a console window"
             } else {

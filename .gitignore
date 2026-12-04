@@ -1,3 +1,7 @@
 node_modules/
 dist/
 rs/target/
+# personal research notes and helper, kept out of the repo
+INVESTIGACION.md
+INVESTIGACION.pdf
+subir-drive.ps1

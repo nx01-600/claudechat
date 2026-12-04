@@ -26,23 +26,35 @@ fn no_window(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
 }
 
-/// Start `wallenv run -- claudechat daemon` detached, so it outlives the session that started it.
+/// How to start the daemon: through `wallenv run --` when its secrets live in wallenv (no
+/// config.env and wallenv installed), otherwise directly (it reads config.env itself).
+fn daemon_command(exe: &Path) -> Command {
+    let mut cmd = if !paths::config_file().is_file() && paths::which("wallenv").is_some() {
+        let mut c = Command::new("wallenv");
+        c.args(["run", "--"]).arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    };
+    cmd.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd
+}
+
+/// Start the daemon detached, so it outlives the session that started it.
 pub fn spawn_daemon() -> anyhow::Result<()> {
     let exe = if paths::bin().is_file() { paths::bin() } else { std::env::current_exe()? };
-    let mut cmd = Command::new("wallenv");
-    cmd.args(["run", "--"]).arg(&exe).arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut cmd = daemon_command(&exe);
     #[cfg(windows)]
     no_window(&mut cmd);
     if cmd.spawn().is_err() {
         // Breakaway is refused when the parent job forbids it; start without it.
-        let mut cmd = Command::new("wallenv");
-        cmd.args(["run", "--"]).arg(&exe).arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut cmd = daemon_command(&exe);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000 | 0x0000_0200);
         }
-        cmd.spawn().context("starting wallenv")?;
+        cmd.spawn().context("starting the claudechat daemon")?;
     }
     Ok(())
 }
@@ -65,9 +77,12 @@ function claude {{
     $exe = (Get-Command claude -CommandType Application | Select-Object -First 1).Source
     $pass = @('mcp','config','doctor','update','install','-p','--print','-v','--version','-h','--help')
     if ($args | Where-Object {{ $pass -contains $_ }}) {{ & $exe @args; return }}
-    $env:CLAUDECONNECT_CHANNEL = '1'
     $extra = @()
-    $chan = @('server:claudeconnect')
+    $chan = @()
+    if (Get-Command claudeconnect -ErrorAction SilentlyContinue) {{
+        $env:CLAUDECONNECT_CHANNEL = '1'
+        $chan = @('server:claudeconnect')
+    }}
     if (-not (Test-Path "$HOME\.claudechat\off")) {{
         $extra = @('--mcp-config', "$HOME\.claudechat\mcp.json", '--settings', "$HOME\.claudechat\settings.json")
         $chan = @('server:claudechat') + $chan
@@ -111,7 +126,11 @@ fn profiles() -> Vec<std::path::PathBuf> {
 }
 
 fn write_profiles(block: Option<&str>) -> anyhow::Result<()> {
-    for p in profiles() {
+    let list = profiles();
+    if list.is_empty() && block.is_some() {
+        println!("[warn] could not find your PowerShell profile: `claude` will start without the phone channel. Run `powershell -c $PROFILE` to check PowerShell works, then `claudechat on` again.");
+    }
+    for p in list {
         let text = std::fs::read_to_string(&p).unwrap_or_default();
         if block.is_none() && !text.contains(BEGIN) {
             continue;
@@ -251,6 +270,124 @@ pub async fn off() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ask(q: &str, default: Option<&str>) -> String {
+    use std::io::Write;
+    loop {
+        match default {
+            Some(d) if !d.is_empty() => print!("{q} [{d}]: "),
+            _ => print!("{q}: "),
+        }
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+            return default.unwrap_or_default().to_string();
+        }
+        let v = line.trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+        if let Some(d) = default {
+            return d.to_string();
+        }
+    }
+}
+
+/// Merge settings into config.env, keeping the other lines.
+pub fn merge_config(text: &str, set: &[(&str, String)]) -> String {
+    let mut out: Vec<String> = text
+        .lines()
+        .filter(|l| !set.iter().any(|(k, _)| l.trim().split_once('=').is_some_and(|(lk, _)| lk.trim() == *k)))
+        .map(str::to_string)
+        .collect();
+    if out.is_empty() {
+        out.push("# claudechat settings (written by `claudechat setup`). Keep this file private.".into());
+    }
+    out.extend(set.iter().map(|(k, v)| format!("{k}={v}")));
+    out.join("\n") + "\n"
+}
+
+fn save_config(set: &[(&str, String)]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(paths::home())?;
+    let text = std::fs::read_to_string(paths::config_file()).unwrap_or_default();
+    std::fs::write(paths::config_file(), merge_config(&text, set))?;
+    println!("[ok] saved {}", paths::config_file().display());
+    Ok(())
+}
+
+/// `claudechat setup`: pick the chat app, enter the bot's details, install and turn on.
+pub async fn wizard() -> anyhow::Result<()> {
+    println!("claudechat setup\n\nWhich chat app will you use on your phone?\n  1) Telegram (easiest: a bot made with @BotFather)\n  2) Matrix / Element X (end-to-end encrypted, needs two matrix.org accounts)");
+    let pick = ask("1 or 2", Some("1"));
+    if pick.starts_with('2') || pick.eq_ignore_ascii_case("matrix") {
+        println!("\nMatrix: your own account plus a second account for the bot, both on matrix.org (or your server).");
+        let hs = ask("Homeserver URL", Some(&paths::setting("MATRIX_HOMESERVER_URL").unwrap_or_else(|| "https://matrix.org".into())));
+        let user = ask("Bot user (e.g. mybot, or @mybot:matrix.org)", paths::setting("MATRIX_BOT_USER").as_deref());
+        let pass = ask("Bot password", None);
+        let owner = loop {
+            let o = ask("Your own account (@you:matrix.org)", paths::setting("MATRIX_OWNER").as_deref());
+            if o.starts_with('@') && o.contains(':') {
+                break o;
+            }
+            println!("It must look like @you:matrix.org");
+        };
+        save_config(&[("CLAUDECHAT_TRANSPORT", "matrix".into()), ("MATRIX_HOMESERVER_URL", hs), ("MATRIX_BOT_USER", user), ("MATRIX_BOT_PASSWORD", pass), ("MATRIX_OWNER", owner)])?;
+        println!("\nThe bot invites you to its rooms when the first session starts: accept them in Element X.");
+    } else {
+        println!("\nTelegram: in Telegram, talk to @BotFather, send /newbot, pick a name, and paste the token it gives you.");
+        let token = ask("Bot token (looks like 123456789:ABC...)", None);
+        let (bot, owner, name) = crate::telegram::discover_owner(&token).await.context("Telegram setup failed: copy the token again from @BotFather (/mybots > your bot > API Token)")?;
+        println!("\nMessage received from: {name} (id {owner})");
+        if !ask("Is that you? (y/n)", Some("y")).to_lowercase().starts_with('y') {
+            bail!("setup stopped: run `claudechat setup` again and send the first message yourself");
+        }
+        save_config(&[("CLAUDECHAT_TRANSPORT", "telegram".into()), ("TELEGRAM_BOT_TOKEN", token.clone()), ("TELEGRAM_OWNER_ID", owner.to_string())])?;
+        if let Err(e) = crate::telegram::hello(&token, owner).await {
+            println!("[warn] could not greet you on Telegram: {e}");
+        }
+        println!("Only you ({name}) can use @{bot}: messages from anyone else are ignored.");
+    }
+    println!();
+    on().await?;
+    println!("\nNext: open a new PowerShell window and run `claude` in any project; that session gets its own chat. `claudechat doctor` checks the rest (voice messages need ffmpeg and a Whisper model).");
+    Ok(())
+}
+
+/// `claudechat doctor`: what is set up and what is missing, with the fix for each.
+pub async fn doctor() -> anyhow::Result<()> {
+    let ok = |good: bool, what: &str, fix: &str| {
+        if good {
+            println!("[ok]   {what}");
+        } else {
+            println!("[fix]  {what}: {fix}");
+        }
+    };
+    let opt = |good: bool, what: &str, without: &str| {
+        if good {
+            println!("[ok]   {what}");
+        } else {
+            println!("[--]   {what} not found: {without}");
+        }
+    };
+    ok(paths::which("claude").is_some(), "Claude Code (claude on PATH)", "install Claude Code first");
+    let transport = crate::chat::transport();
+    println!("       chat app: {transport}");
+    for k in crate::chat::required_settings(&transport) {
+        ok(paths::setting(k).is_some(), k, "run `claudechat setup`");
+    }
+    ok(paths::bin().is_file(), "installed in ~/.claudechat/bin", "run `claudechat setup` (or `claudechat install`)");
+    ok(!paths::is_off(), "turned on", "run `claudechat on`");
+    ok(paths::which("ffmpeg").is_some(), "ffmpeg (voice messages)", "winget install Gyan.FFmpeg");
+    ok(crate::stt::model_path().is_file(), "Whisper model (voice messages)", "install claudeTalk (it downloads the model) or set CLAUDECHAT_WHISPER_MODEL");
+    opt(crate::launch::has_warp(), "Warp", "sessions opened from the phone use a console window");
+    opt(crate::launch::has_claudeconnect(), "claudeconnect", "sessions get only the claudechat channel");
+    opt(paths::which("rclone").is_some(), "rclone (files over 8 MB go to Google Drive)", "bigger files cannot be shared");
+    match tokio::time::timeout(std::time::Duration::from_secs(3), crate::ipc::oneshot(&crate::ipc::Msg::Status, true)).await {
+        Ok(Ok(Some(crate::ipc::Msg::Info { text }))) => println!("[ok]   daemon: {text}"),
+        _ => println!("[--]   daemon not running (it starts with the first session; log: {})", paths::log().display()),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +401,13 @@ mod tests {
         assert!(once.starts_with("Set-Alias ll ls"));
         assert_eq!(edit_profile(&once, None), base);
         assert!(profile_block().contains("--dangerously-load-development-channels @chan"));
+    }
+
+    #[test]
+    fn config_merge_replaces_keys() {
+        let t = merge_config("", &[("A", "1".into())]);
+        assert!(t.starts_with("# claudechat"));
+        let t2 = merge_config(&t, &[("A", "2".into()), ("B", "x".into())]);
+        assert_eq!(crate::paths::parse_config(&t2), vec![("A".into(), "2".into()), ("B".into(), "x".into())]);
     }
 }

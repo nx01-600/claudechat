@@ -1,0 +1,16 @@
+# Builds the release binaries and packs dist\claudechat-windows-x64.zip (what goes on GitHub Releases).
+#   powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+& cmd /c "`"$root\rs\build.cmd`" cargo build --release"
+if ($LASTEXITCODE -ne 0) { throw "build failed" }
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'C:\ccb' }
+$stage = Join-Path $root 'dist\claudechat'
+Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $stage | Out-Null
+Copy-Item "$target\release\claudechat.exe", "$target\release\claudechat-tray.exe" $stage
+Copy-Item "$root\README.md", "$root\LICENSE", "$root\NOTICE" $stage
+$zip = Join-Path $root 'dist\claudechat-windows-x64.zip'
+Remove-Item -Force $zip -ErrorAction SilentlyContinue
+Compress-Archive -Path "$stage\*" -DestinationPath $zip
+Write-Host "packed $zip"

@@ -1,7 +1,7 @@
-//! The always-on part: one Matrix login (one device, end-to-end encrypted) shared by every
-//! Claude Code session. Shims connect over a named pipe. The daemon keeps the "Claude Chat" room,
-//! which belongs to the hub session (general questions, opening and closing sessions), plus one
-//! room per session. Each session talks only in its own room.
+//! The always-on part: one chat login (Telegram bot or Matrix device) shared by every Claude
+//! Code session. Shims connect over a named pipe. The daemon keeps the "Claude Chat" room, which
+//! belongs to the hub session (general questions, opening and closing sessions), plus one room
+//! per session. Each session talks only in its own room.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -10,51 +10,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use matrix_sdk::config::SyncSettings;
-use matrix_sdk::encryption::EncryptionSettings;
-use matrix_sdk::event_handler::Ctx;
-use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use matrix_sdk::room::Room;
-use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
-use matrix_sdk::ruma::events::InitialStateEvent;
-use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent};
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, UserId};
-use matrix_sdk::{Client, RoomMemberships};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::{Mutex, mpsc};
 
+use crate::chat::{Attachment, Chat, Inbound, Kind, LAST_SYNC, log, unix_now};
 use crate::ipc::{self, Msg};
 use crate::mcp::HUB;
 use crate::paths;
 use crate::router::{MenuRoute, hub_switch, parse_verdict};
 use crate::stt::Stt;
 
-/// Rooms are keyed by session name; the hub's room is titled this instead of "Claude · <name>".
-const HUB_TITLE: &str = "Claude Chat";
-/// Key the hub room had before it was renamed.
-const OLD_GENERAL: &str = "General";
 /// A voice message is kept this long (in case the owner asks to save it), then deleted.
 const AUDIO_KEEP: Duration = Duration::from_secs(10 * 60);
 const OFFLINE_GRACE: Duration = Duration::from_secs(30);
 /// The daemon only lives while Claude Code sessions are open: it exits after this long with none
 /// (longer than OFFLINE_GRACE, so the last "desconectada" notice still goes out).
 const IDLE_EXIT: Duration = Duration::from_secs(60);
-const CHUNK: usize = 30_000;
 /// With the sync loop silent for this long (no success, no error) the daemon exits and the tray
 /// starts a fresh one within 15 s: covers a sync stuck behind a hung handler. A network outage
 /// keeps failing and retrying, so it never trips this.
 const SYNC_STALL: Duration = Duration::from_secs(10 * 60);
-/// Unix seconds of the sync loop's last sign of life (a long poll returns at least every 30 s).
-static LAST_SYNC: AtomicU64 = AtomicU64::new(0);
-/// Set when a sync fails, so the log shows when it came back.
-static SYNC_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
 /// After a menu was last seen in a session, how long a message made only of menu keys ("2",
 /// "enter", "ab") is held back from Claude even if no menu is open: it was meant for the menu
 /// (typed ahead, or late), and delivering it later would look like the owner wrote it.
@@ -70,11 +47,10 @@ struct Sess {
 }
 
 struct State {
-    client: Client,
-    owner: OwnedUserId,
-    me: OwnedUserId,
-    hub_room: OwnedRoomId,
-    rooms: Mutex<HashMap<String, OwnedRoomId>>,
+    chat: Chat,
+    transport: String,
+    hub_room: String,
+    rooms: Mutex<HashMap<String, String>>,
     sessions: Mutex<Vec<Sess>>,
     /// permission request id -> session name
     perms: Mutex<HashMap<String, String>>,
@@ -90,64 +66,15 @@ struct State {
     /// One menu answer at a time, so quick messages are pressed in order.
     menu_turn: Mutex<()>,
     /// The owner's latest events, so none is handled twice.
-    seen: Mutex<VecDeque<OwnedEventId>>,
+    seen: Mutex<VecDeque<String>>,
 }
 
-fn env(name: &str) -> anyhow::Result<String> {
-    std::env::var(name).with_context(|| format!("{name} is not set (fill it in wallenv)"))
-}
-
-fn rooms_file() -> PathBuf {
-    paths::home().join("rooms.json")
-}
-
-fn load_rooms() -> HashMap<String, OwnedRoomId> {
-    std::fs::read_to_string(rooms_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
-
-fn log(msg: impl AsRef<str>) {
-    use std::io::Write;
-    let line = format!("{} {}\n", now_secs(), msg.as_ref());
-    eprint!("{line}");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(paths::log()) {
-        let _ = f.write_all(line.as_bytes());
-    }
+fn load_rooms(transport: &str) -> HashMap<String, String> {
+    std::fs::read_to_string(crate::chat::rooms_file(transport)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn now_secs() -> String {
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("{s}")
-}
-
-async fn login() -> anyhow::Result<Client> {
-    let hs = std::env::var("MATRIX_HOMESERVER_URL").unwrap_or_else(|_| "https://matrix.org".into());
-    let user = env("MATRIX_BOT_USER")?;
-    let password = env("MATRIX_BOT_PASSWORD")?;
-    std::fs::create_dir_all(paths::store())?;
-    let client = Client::builder()
-        .homeserver_url(&hs)
-        .sqlite_store(paths::store(), None)
-        .with_encryption_settings(EncryptionSettings { auto_enable_cross_signing: true, ..Default::default() })
-        .build()
-        .await?;
-
-    let session_file = paths::home().join("session.json");
-    let saved: Option<matrix_sdk::authentication::matrix::MatrixSession> =
-        std::fs::read_to_string(&session_file).ok().and_then(|s| serde_json::from_str(&s).ok());
-    if let Some(s) = saved.clone() {
-        if client.restore_session(s).await.is_ok() && client.whoami().await.is_ok() {
-            return Ok(client);
-        }
-        log("stored session rejected, logging in again");
-    }
-    let mut login = client.matrix_auth().login_username(&user, &password).initial_device_display_name("claudechat");
-    if let Some(s) = &saved {
-        login = login.device_id(s.meta.device_id.as_str());
-    }
-    login.send().await.context("Matrix login failed")?;
-    let session = client.matrix_auth().session().context("no session after login")?;
-    std::fs::write(&session_file, serde_json::to_string(&session)?)?;
-    Ok(client)
+    unix_now().to_string()
 }
 
 /// An open Claude Code session, as the hub sees it.
@@ -213,55 +140,23 @@ fn tray_alive() -> bool {
     }
 }
 
-fn title(key: &str) -> String {
-    if key == HUB { HUB_TITLE.to_string() } else { format!("Claude · {key}") }
-}
-
 impl State {
     async fn save_rooms(&self) {
         let rooms = self.rooms.lock().await.clone();
-        let _ = std::fs::write(rooms_file(), serde_json::to_string_pretty(&rooms).unwrap_or_default());
+        let _ = std::fs::write(crate::chat::rooms_file(&self.transport), serde_json::to_string_pretty(&rooms).unwrap_or_default());
     }
 
-    /// The room for a session name (HUB = Claude Chat): reuse, find by title, or create.
-    async fn ensure_room(client: &Client, owner: &UserId, rooms: &mut HashMap<String, OwnedRoomId>, key: &str) -> anyhow::Result<OwnedRoomId> {
-        let title = title(key);
-        let mut room = rooms.get(key).and_then(|id| client.get_room(id)).filter(|r| r.state() == matrix_sdk::RoomState::Joined);
-        if room.is_none() {
-            room = client.joined_rooms().into_iter().find(|r| r.name().as_deref() == Some(title.as_str()));
-        }
-        let room = match room {
-            Some(r) => r,
-            None => {
-                let mut req = CreateRoom::new();
-                req.name = Some(title.clone());
-                req.topic = Some(if key == HUB {
-                    "Claude Code en general: preguntas rápidas, abrir y cerrar sesiones.".into()
-                } else {
-                    format!("Sesión de Claude Code en la carpeta {key}")
-                });
-                req.invite = vec![owner.to_owned()];
-                req.preset = Some(RoomPreset::TrustedPrivateChat);
-                req.initial_state = vec![InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults()).to_raw_any()];
-                log(format!("creating room {title}"));
-                client.create_room(req).await?
-            }
-        };
-        // Re-invite the owner if they left.
-        let member = room.get_member_no_sync(owner).await.ok().flatten();
-        let inside = member.is_some_and(|m| RoomMemberships::ACTIVE.matches(m.membership()));
-        if !inside {
-            let _ = room.invite_user_by_id(owner).await;
-        }
-        rooms.insert(key.to_string(), room.room_id().to_owned());
-        Ok(room.room_id().to_owned())
-    }
-
-    async fn room_for(&self, key: &str) -> anyhow::Result<OwnedRoomId> {
+    /// The room for a session name (HUB = Claude Chat): reuse, find, or create.
+    async fn room_for(&self, key: &str) -> anyhow::Result<String> {
         let mut rooms = self.rooms.lock().await;
-        let id = Self::ensure_room(&self.client, &self.owner, &mut rooms, key).await?;
+        let known = rooms.get(key).cloned();
+        let id = self.chat.room(key, known.as_deref()).await?;
+        let changed = known.as_deref() != Some(id.as_str());
+        rooms.insert(key.to_string(), id.clone());
         drop(rooms);
-        self.save_rooms().await;
+        if changed {
+            self.save_rooms().await;
+        }
         Ok(id)
     }
 
@@ -269,29 +164,8 @@ impl State {
         self.menus.lock().await.insert(session.to_string(), Instant::now());
     }
 
-    async fn post(&self, room_id: &OwnedRoomId, text: &str, notice: bool) -> Option<OwnedEventId> {
-        let room = self.client.get_room(room_id)?;
-        let mut last = None;
-        for part in chunks(text, CHUNK) {
-            let content = if notice { RoomMessageEventContent::notice_plain(part) } else { RoomMessageEventContent::text_plain(part) };
-            // The SDK does not retry network failures. One transaction id for every attempt, so
-            // the server drops a repeat whose first try did arrive.
-            let txn = matrix_sdk::ruma::TransactionId::new();
-            for wait in [5, 15, 40, 0] {
-                match room.send(content.clone()).with_transaction_id(txn.clone()).await {
-                    Ok(r) => {
-                        last = Some(r.response.event_id);
-                        break;
-                    }
-                    Err(e) if wait > 0 => {
-                        log(format!("send failed, retrying in {wait} s: {e}"));
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                    }
-                    Err(e) => log(format!("send failed, message lost: {e}")),
-                }
-            }
-        }
-        last
+    async fn post(&self, room: &str, text: &str, notice: bool) {
+        self.chat.post(room, text, notice).await;
     }
 
     async fn hub_notice(&self, text: &str) {
@@ -308,7 +182,7 @@ impl State {
 
     async fn verdict(&self, request_id: &str, allow: bool) -> String {
         let Some(session) = self.perms.lock().await.remove(request_id) else {
-            return format!("No hay ningún permiso pendiente con el código {request_id}.");
+            return format!("No hay ningún permiso pendiente con el código {request_id}.{}", self.pending_hint().await);
         };
         let sessions = self.sessions.lock().await;
         match sessions.iter().find(|s| s.name == session) {
@@ -320,20 +194,20 @@ impl State {
         }
     }
 
+    /// " Pendientes: y abcde (okun)..." or "" when nothing waits.
+    async fn pending_hint(&self) -> String {
+        let perms = self.perms.lock().await;
+        if perms.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = perms.iter().map(|(id, s)| format!("y {id} / n {id} ({s})")).collect();
+        format!(" Pendientes: {}", list.join("; "))
+    }
+
     /// A small file from a session, posted inside its own room.
     async fn send_file(&self, name: &str, path: &str, caption: &str) -> anyhow::Result<()> {
-        use matrix_sdk::attachment::AttachmentConfig;
-        use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
-        let data = tokio::fs::read(path).await?;
-        let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-        let mime = mime_for(&file);
-        let room = self.client.get_room(&self.room_for(name).await?).context("room missing")?;
-        let mut config = AttachmentConfig::new();
-        if !caption.is_empty() {
-            config = config.caption(Some(TextMessageEventContent::plain(caption)));
-        }
-        room.send_attachment(file, &mime, data, config).await?;
-        Ok(())
+        let room = self.room_for(name).await?;
+        self.chat.send_file(&room, path, caption).await
     }
 
     /// Output from a session, in its own room (a normal message, so the phone rings).
@@ -391,7 +265,7 @@ impl State {
             .iter()
             .map(|s| format!("{} ({}){}", s.name, s.dir, if s.phone { "" } else { " [sin chat en el celular]" }))
             .collect();
-        format!("running as {}, sessions: {}", self.me, if list.is_empty() { "none".into() } else { list.join("; ") })
+        format!("running as {} ({}), sessions: {}", self.chat.me(), self.transport, if list.is_empty() { "none".into() } else { list.join("; ") })
     }
 
     /// The folder files from the phone go to: the session's own folder, else the inbox.
@@ -401,58 +275,17 @@ impl State {
     }
 }
 
-fn mime_for(file: &str) -> mime::Mime {
-    let ext = file.rsplit('.').next().unwrap_or_default().to_lowercase();
-    let m = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "txt" | "md" | "log" | "csv" => "text/plain",
-        "json" => "application/json",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "ogg" | "opus" => "audio/ogg",
-        "wav" => "audio/wav",
-        "zip" => "application/zip",
-        _ => "application/octet-stream",
-    };
-    m.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM)
-}
-
-fn chunks(text: &str, max: usize) -> Vec<String> {
-    let mut out = vec![];
-    let mut cur = String::new();
-    for line in text.split_inclusive('\n') {
-        if cur.len() + line.len() > max && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-        }
-        cur.push_str(line);
-        while cur.len() > max {
-            let cut = (0..=max).rev().find(|&i| cur.is_char_boundary(i)).unwrap_or(0);
-            out.push(cur[..cut].to_string());
-            cur = cur[cut..].to_string();
-        }
-    }
-    if !cur.is_empty() || out.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
 /// Saves a file the owner sent from the phone into `dir`; returns the local path.
-async fn save_attachment(state: &State, dir: PathBuf, msg: &MessageType) -> Option<PathBuf> {
-    let (source, name) = match msg {
-        MessageType::File(c) => (c.source.clone(), c.filename().to_string()),
-        MessageType::Image(c) => (c.source.clone(), c.filename().to_string()),
-        MessageType::Video(c) => (c.source.clone(), c.filename().to_string()),
-        MessageType::Audio(c) => (c.source.clone(), c.filename().to_string()),
-        _ => return None,
+async fn save_attachment(state: &State, dir: PathBuf, file: Option<&Attachment>) -> Option<PathBuf> {
+    let file = file?;
+    let data = match state.chat.download(file).await {
+        Ok(d) => d,
+        Err(e) => {
+            log(format!("download failed: {e:#}"));
+            return None;
+        }
     };
-    let req = MediaRequestParameters { source, format: MediaFormat::File };
-    let data = state.client.media().get_media_content(&req, true).await.ok()?;
+    let name = &file.name;
     let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
     std::fs::create_dir_all(&dir).ok()?;
     let mut path = dir.join(&safe);
@@ -469,8 +302,8 @@ async fn save_attachment(state: &State, dir: PathBuf, msg: &MessageType) -> Opti
 /// A voice message: transcribed on this PC, the text goes to Claude instead of the file. The
 /// audio waits AUDIO_KEEP in ~/.claudechat/audio (Claude copies it out if the owner asks to keep
 /// it), then it is deleted. Returns the content to deliver.
-async fn voice(state: &State, msg: &MessageType, meta: &mut Map<String, Value>) -> Option<String> {
-    let path = save_attachment(state, paths::home().join("audio"), msg).await?;
+async fn voice(state: &State, file: Option<&Attachment>, meta: &mut Map<String, Value>) -> Option<String> {
+    let path = save_attachment(state, paths::home().join("audio"), file).await?;
     let stt = state.stt.clone();
     let p = path.clone();
     let text = tokio::task::spawn_blocking(move || stt.transcribe(&p)).await.ok().map(|r| r.map_err(|e| format!("{e:#}")));
@@ -535,7 +368,7 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                     let st = state.clone();
                     tokio::spawn(async move {
                         if let Ok(room) = st.room_for(&name).await {
-                            st.post(&room, &format!("Sesión {name} conectada."), true).await;
+                            st.post(&room, &format!("Sesión {name} conectada. Escribe !ayuda para ver los comandos."), true).await;
                         }
                     });
                 }
@@ -636,37 +469,15 @@ pub async fn run() -> anyhow::Result<()> {
     // first_pipe_instance makes a second daemon fail here instead of running twice.
     let mut server = ServerOptions::new().first_pipe_instance(true).create(ipc::pipe_name()).context("claudechat daemon already running")?;
 
-    let owner: OwnedUserId = env("MATRIX_OWNER")?.parse().context("MATRIX_OWNER must look like @name:matrix.org")?;
-    let client = login().await?;
-    let me = client.user_id().context("no user id")?.to_owned();
-    log(format!("logged in as {me}"));
-
-    if let Ok(key) = std::env::var("MATRIX_BOT_RECOVERY_KEY") {
-        if let Err(e) = client.encryption().recovery().recover(&key).await {
-            log(format!("recovery failed: {e}"));
-        }
-    }
-
-    // Skip whatever arrived while the daemon was off: sync once before adding handlers.
-    client.sync_once(SyncSettings::default()).await?;
-
-    let mut rooms = load_rooms();
-    // The old "Claude · General" room becomes Claude Chat (same room, renamed).
-    if let Some(id) = rooms.remove(OLD_GENERAL) {
-        if let Some(room) = client.get_room(&id) {
-            if let Err(e) = room.set_name(HUB_TITLE.into()).await {
-                log(format!("renaming General failed: {e}"));
-            }
-            let topic = "Claude Code en general: preguntas rápidas, abrir y cerrar sesiones.";
-            let _ = room.set_room_topic(topic).await;
-        }
-        rooms.entry(HUB.to_string()).or_insert(id);
-    }
-    let hub_room = State::ensure_room(&client, &owner, &mut rooms, HUB).await?;
+    let transport = crate::chat::transport();
+    let mut rooms = load_rooms(&transport);
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Inbound>();
+    let chat = Chat::connect(&transport, &mut rooms, in_tx).await?;
+    let hub_room = chat.room(HUB, rooms.get(HUB).map(String::as_str)).await?;
+    rooms.insert(HUB.to_string(), hub_room.clone());
     let state = Arc::new(State {
-        client: client.clone(),
-        owner,
-        me,
+        chat,
+        transport,
         hub_room,
         rooms: Mutex::new(rooms),
         sessions: Default::default(),
@@ -682,32 +493,11 @@ pub async fn run() -> anyhow::Result<()> {
     });
     state.save_rooms().await;
 
-    client.add_event_handler_context(state.clone());
-    client.add_event_handler(on_room_message);
-    // Accept nothing else: the bot only lives in rooms it created.
-
-    let sync_client = client.clone();
+    // The owner's messages, one at a time and in order (menu keys must be pressed in order).
+    let st = state.clone();
     tokio::spawn(async move {
-        loop {
-            // No token: the SDK resumes from the last sync it stored. A fixed token here made every
-            // restart after a failed sync (the PC asleep, the network gone) replay each message
-            // since the daemon started.
-            let settings = SyncSettings::default().timeout(Duration::from_secs(30));
-            let r = sync_client
-                .sync_with_callback(settings, |_| async {
-                    LAST_SYNC.store(unix_now(), Ordering::Relaxed);
-                    if SYNC_DOWN.swap(false, Ordering::Relaxed) {
-                        log("sync back");
-                    }
-                    matrix_sdk::LoopCtrl::Continue
-                })
-                .await;
-            if let Err(e) = r {
-                SYNC_DOWN.store(true, Ordering::Relaxed);
-                LAST_SYNC.store(unix_now(), Ordering::Relaxed);
-                log(format!("sync stopped: {e}, retrying in 10 s"));
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
+        while let Some(m) = in_rx.recv().await {
+            on_message(&st, m).await;
         }
     });
 
@@ -728,7 +518,7 @@ pub async fn run() -> anyhow::Result<()> {
         tokio::select! {
             _ = tick.tick() => {
                 if unix_now().saturating_sub(LAST_SYNC.load(Ordering::Relaxed)) >= SYNC_STALL.as_secs() {
-                    log("Matrix sync silent for 10 minutes, exiting so a fresh daemon takes over");
+                    log("chat sync silent for 10 minutes, exiting so a fresh daemon takes over");
                     let _ = tokio::time::timeout(Duration::from_secs(5), state.hub.stop()).await;
                     std::process::exit(1);
                 }
@@ -772,51 +562,30 @@ pub async fn run() -> anyhow::Result<()> {
 }
 
 pub fn check_env() -> anyhow::Result<()> {
-    for k in ["MATRIX_BOT_USER", "MATRIX_BOT_PASSWORD", "MATRIX_OWNER"] {
-        if std::env::var(k).map(|v| v.is_empty()).unwrap_or(true) {
-            bail!("{k} is not set: fill it in the wallenv app");
+    for k in crate::chat::required_settings(&crate::chat::transport()) {
+        if paths::setting(k).is_none() {
+            bail!("{k} is not set: run `claudechat setup` (or set it in wallenv)");
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::chunks;
-
-    #[test]
-    fn chunking() {
-        assert_eq!(chunks("hola", 10), vec!["hola"]);
-        let parts = chunks("aaaa\nbbbb\ncccc\n", 10);
-        assert_eq!(parts.concat(), "aaaa\nbbbb\ncccc\n");
-        assert!(parts.iter().all(|p| p.len() <= 10));
-        let long = "ñ".repeat(20);
-        assert!(chunks(&long, 7).iter().all(|p| p.len() <= 7));
-    }
-}
-
-async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state): Ctx<Arc<State>>) {
-    if ev.sender != state.owner || ev.sender == state.me {
-        return;
-    }
-    // Each event once, even if a sync hands it back: a replay would retype slash commands,
+async fn on_message(state: &Arc<State>, ev: Inbound) {
+    // Each message once, even if a sync hands it back: a replay would retype slash commands,
     // re-answer permissions and deliver old messages to Claude as new.
     {
         let mut seen = state.seen.lock().await;
-        if seen.contains(&ev.event_id) {
-            log(format!("duplicate event {} skipped", ev.event_id));
+        if seen.contains(&ev.id) {
+            log(format!("duplicate event {} skipped", ev.id));
             return;
         }
         if seen.len() >= 1000 {
             seen.pop_front();
         }
-        seen.push_back(ev.event_id.clone());
+        seen.push_back(ev.id.clone());
     }
-    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
-        return; // edits
-    }
-    let room_id = room.room_id().to_owned();
-    let body = ev.content.body().to_string();
+    let room_id = ev.room.clone();
+    let body = ev.body.clone();
     let is_hub = room_id == state.hub_room;
     let session = if is_hub {
         HUB.to_string()
@@ -833,6 +602,47 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
         state.post(&room_id, &t, true).await;
         return;
     }
+    if ev.kind == Kind::Text && crate::router::looks_like_verdict(&body) && !state.perms.lock().await.is_empty() {
+        let t = format!("No entendí «{}» como respuesta a un permiso.{}", body.trim(), state.pending_hint().await);
+        state.post(&room_id, &t, true).await;
+        return;
+    }
+    if ev.kind == Kind::Text && crate::router::is_help(&body) {
+        state.post(&room_id, crate::router::PHONE_HELP, true).await;
+        return;
+    }
+    if ev.kind == Kind::Text {
+        match crate::router::bang(&body) {
+            Some(crate::router::Bang::Help) => {
+                state.post(&room_id, crate::router::PHONE_HELP, true).await;
+                return;
+            }
+            Some(crate::router::Bang::Screen) if is_hub => {
+                state.post(&room_id, "!pantalla funciona en el chat de cada sesión.", true).await;
+                return;
+            }
+            Some(crate::router::Bang::Screen) => {
+                let t = screen(state, &session).await;
+                state.post(&room_id, &t, false).await;
+                return;
+            }
+            Some(crate::router::Bang::Unknown(hint)) => {
+                let t = match hint {
+                    Some(h) => format!("No conozco «{}». ¿Quisiste decir {h}? Escribe !ayuda para ver los comandos.", body.trim()),
+                    None => format!("No conozco «{}». Escribe !ayuda para ver los comandos.", body.trim()),
+                };
+                state.post(&room_id, &t, true).await;
+                return;
+            }
+            None => {}
+        }
+    }
+    if is_hub && ev.kind == Kind::Text && !crate::hub::is_on() {
+        if let Some(word) = crate::router::hub_switch_typo(&body) {
+            state.post(&room_id, &format!("Claude Chat está apagado. ¿Quisiste decir {word}?"), true).await;
+            return;
+        }
+    }
     if is_hub {
         if let Some(on) = hub_switch(&body) {
             let t = match crate::hub::set_on(on) {
@@ -846,43 +656,37 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(state
     }
 
     // "/clear", "/compact", "/model sonnet": Claude Code commands, typed into the terminal.
-    if body.starts_with('/') && matches!(ev.content.msgtype, MessageType::Text(_)) {
-        let t = slash(&state, &session, body.trim(), Some(room_id.clone())).await;
+    if body.starts_with('/') && ev.kind == Kind::Text {
+        let t = slash(state, &session, body.trim(), Some(room_id.clone())).await;
         state.post(&room_id, &t, true).await;
         return;
     }
-    if !is_hub && matches!(ev.content.msgtype, MessageType::Text(_)) {
-        if body.trim().eq_ignore_ascii_case("!pantalla") {
-            let t = screen(&state, &session).await;
-            state.post(&room_id, &t, false).await;
-            return;
-        }
-    }
 
     let mut meta = Map::new();
-    meta.insert("ts".into(), json!(ev.origin_server_ts.as_secs().to_string()));
+    meta.insert("ts".into(), json!(ev.ts.to_string()));
     if is_hub {
-        to_hub(&state, &room_id, body, &ev.content.msgtype, meta).await;
+        to_hub(state, &room_id, body, &ev, meta).await;
         return;
     }
-    let content = if matches!(ev.content.msgtype, MessageType::Audio(_)) {
-        voice(&state, &ev.content.msgtype, &mut meta).await.unwrap_or(body)
+    let content = if ev.kind == Kind::Voice {
+        voice(state, ev.file.as_ref(), &mut meta).await.unwrap_or(body)
     } else {
         let dir = state.session_dir(&session).await;
-        if let Some(p) = save_attachment(&state, dir, &ev.content.msgtype).await {
+        if let Some(p) = save_attachment(state, dir, ev.file.as_ref()).await {
             meta.insert("file_path".into(), json!(p.to_string_lossy()));
         }
         body
     };
     // Menu answers, typed or spoken, go to the menu and never to Claude.
-    if matches!(ev.content.msgtype, MessageType::Text(_) | MessageType::Audio(_)) {
-        if let Some(t) = menu_input(&state, &session, content.trim()).await {
+    if matches!(ev.kind, Kind::Text | Kind::Voice) {
+        if let Some(t) = menu_input(state, &session, content.trim()).await {
             state.post(&room_id, &t, false).await;
             return;
         }
     }
     if !state.deliver(&session, content, meta).await {
-        state.post(&room_id, &format!("La sesión {session} no está abierta. Pídele a Claude Chat que la abra."), true).await;
+        let how = if crate::hub::is_on() { "Pídele a Claude Chat que la abra." } else { "Escribe activate en Claude Chat y pídele que la abra." };
+        state.post(&room_id, &format!("La sesión {session} no está abierta. {how}"), true).await;
     }
 }
 
@@ -898,7 +702,7 @@ async fn session_pid(state: &State, session: &str) -> Result<u32, String> {
 
 /// A slash command from the phone. Sessions: typed into their terminal; if it opens a menu, the
 /// menu goes to `menu_to`. Claude Chat (headless) only knows /clear, which starts a new conversation.
-async fn slash(state: &Arc<State>, session: &str, cmd: &str, menu_to: Option<OwnedRoomId>) -> String {
+async fn slash(state: &Arc<State>, session: &str, cmd: &str, menu_to: Option<String>) -> String {
     if session == HUB {
         if cmd == "/clear" || cmd == "/new" {
             state.hub.stop().await; // the tick starts a fresh one within seconds
@@ -961,7 +765,7 @@ async fn keys(state: &State, session: &str, spec: &str) -> String {
 
 /// After typing a command into session `pid`: send its menu to `room` if one opens. The session
 /// counts as in a menu from now, so answers sent before the menu shows are not delivered.
-async fn watch(state: &Arc<State>, session: &str, pid: u32, room: OwnedRoomId) {
+async fn watch(state: &Arc<State>, session: &str, pid: u32, room: String) {
     state.touch_menu(session).await;
     let (st, name) = (state.clone(), session.to_string());
     tokio::spawn(async move {
@@ -1004,19 +808,19 @@ async fn menu_input(state: &State, session: &str, body: &str) -> Option<String> 
 }
 
 // A phone message for the headless hub, with voice and files turned into text lines.
-async fn to_hub(state: &State, room_id: &OwnedRoomId, body: String, msg: &MessageType, mut meta: Map<String, Value>) {
+async fn to_hub(state: &State, room_id: &str, body: String, ev: &Inbound, mut meta: Map<String, Value>) {
     if !crate::hub::is_on() {
         state.post(room_id, "Claude Chat está apagado. Escribe activate para encenderlo.", true).await;
         return;
     }
-    let text = if matches!(msg, MessageType::Audio(_)) {
-        let t = voice(state, msg, &mut meta).await.unwrap_or(body);
+    let text = if ev.kind == Kind::Voice {
+        let t = voice(state, ev.file.as_ref(), &mut meta).await.unwrap_or(body);
         match meta.get("audio_path").and_then(|v| v.as_str()) {
             Some(p) => format!("{t}\n[audio: {p}]"),
             None => t,
         }
     } else {
-        match save_attachment(state, crate::hub::dir().join("archivos"), msg).await {
+        match save_attachment(state, crate::hub::dir().join("archivos"), ev.file.as_ref()).await {
             Some(p) => format!("{body}\n[archivo: {}]", p.display()),
             None => body,
         }
@@ -1028,5 +832,5 @@ async fn to_hub(state: &State, room_id: &OwnedRoomId, body: String, msg: &Messag
         // Not running yet (or it died): the tick restarts it within seconds.
         tokio::time::sleep(Duration::from_secs(6)).await;
     }
-    state.post(room_id, "Claude Chat no responde. Revisa el ícono de claudechat en el PC.", true).await;
+    state.post(room_id, "Claude Chat no responde. Escribe deactivate y luego activate para reiniciarlo; si sigue igual, revisa el ícono de claudechat en el PC.", true).await;
 }

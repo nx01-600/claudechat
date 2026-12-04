@@ -12,7 +12,7 @@ const IDLE_UNLOAD: Duration = Duration::from_secs(15 * 60);
 const MODEL_FILE: &str = "ggml-large-v3-turbo-q8_0.bin";
 
 /// claudeTalk's model folder (it downloads the model); CLAUDECHAT_WHISPER_MODEL overrides.
-fn model_path() -> PathBuf {
+pub fn model_path() -> PathBuf {
     if let Some(p) = std::env::var_os("CLAUDECHAT_WHISPER_MODEL") {
         return p.into();
     }
@@ -69,7 +69,7 @@ impl Stt {
         let mut g = self.0.lock().unwrap();
         if g.ctx.is_none() {
             let path = model_path();
-            anyhow::ensure!(path.is_file(), "no Whisper model at {} (claudeTalk downloads it)", path.display());
+            anyhow::ensure!(path.is_file(), "no Whisper model at {} (claudeTalk downloads it; or set CLAUDECHAT_WHISPER_MODEL to a ggml model file)", path.display());
             let device = pick_gpu();
             let load = |gpu: bool| {
                 let mut p = WhisperContextParameters::default();
@@ -95,7 +95,7 @@ impl Stt {
     }
 }
 
-/// Any audio file to 16 kHz mono f32, through ffmpeg (Element sends Ogg/Opus).
+/// Any audio file to 16 kHz mono f32, through ffmpeg (Element and Telegram send Ogg/Opus).
 fn decode(audio: &Path) -> anyhow::Result<Vec<f32>> {
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.args(["-loglevel", "error", "-i"]).arg(audio).args(["-f", "f32le", "-ac", "1", "-ar", "16000", "-"]);
@@ -104,7 +104,7 @@ fn decode(audio: &Path) -> anyhow::Result<Vec<f32>> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| anyhow::anyhow!("ffmpeg: {e}"))?;
+    let out = cmd.output().map_err(|e| anyhow::anyhow!("ffmpeg could not run ({e}): install it with `winget install Gyan.FFmpeg` and restart claudechat"))?;
     anyhow::ensure!(out.status.success(), "ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }

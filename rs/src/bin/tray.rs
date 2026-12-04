@@ -28,14 +28,14 @@ fn pipe_name() -> String {
     format!(r"\\.\pipe\claudechat-{}", std::env::var("USERNAME").unwrap_or_else(|_| "user".into()))
 }
 
-/// Start the daemon through wallenv (it holds the Matrix secrets) unless it is running.
+/// Start the daemon unless it is running.
 fn ensure_daemon() {
     if std::fs::OpenOptions::new().read(true).write(true).open(pipe_name()).is_ok() {
         return;
     }
-    let exe = home().join("bin").join("claudechat.exe");
-    let mut cmd = Command::new("wallenv");
-    cmd.args(["run", "--"]).arg(exe).arg("daemon");
+    // `claudechat spawn-daemon` decides how (wallenv or config.env) and detaches it.
+    let mut cmd = Command::new(home().join("bin").join("claudechat.exe"));
+    cmd.arg("spawn-daemon");
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000 | 0x0000_0200);
     let _ = cmd.spawn();

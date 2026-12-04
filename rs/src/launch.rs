@@ -24,8 +24,21 @@ fn channel_args() -> Vec<String> {
         home.join("settings.json").to_string_lossy().into(),
         "--dangerously-load-development-channels".into(),
         "server:claudechat".into(),
-        "server:claudeconnect".into(),
     ]
+    .into_iter()
+    .chain(has_claudeconnect().then(|| "server:claudeconnect".into()))
+    .collect()
+}
+
+/// claudeconnect (messages between sessions on different PCs) is optional.
+pub fn has_claudeconnect() -> bool {
+    paths::which("claudeconnect").is_some()
+}
+
+/// Warp is optional: without it sessions open in a console window. Sessions open through its
+/// warp:// links, so the registered link handler is what counts.
+pub fn has_warp() -> bool {
+    Command::new("reg").args(["query", r"HKCR\warp"]).output().is_ok_and(|o| o.status.success())
 }
 
 /// Args for `claudechat start`: "new", "continue" or "resume" (with a session id).
@@ -461,7 +474,7 @@ pub fn tail(screen: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-pub const MENU_HELP: &str = "Responde con el número de la opción, o con teclas: ar / ab (arriba, abajo), iz / de, enter, esc. Varias seguidas valen: ab ab enter.";
+pub const MENU_HELP: &str = "Responde con el número de la opción, o con teclas: ar / ab (arriba, abajo), iz / de, enter. Varias seguidas valen: ab ab enter. Para salir del menú: esc.";
 
 /// What the phone gets for an open menu.
 pub fn menu_text(m: &Menu) -> String {

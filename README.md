@@ -1,78 +1,156 @@
-# claudechat
+<p align="center">
+  <img src="assets/logo.svg" width="120" alt="claudechat logo">
+</p>
 
-Your Claude Code on your phone, through Matrix (Element X). Like Remote Control, but in a chat app
-you own: one general chat for Claude Code as a whole, plus one chat per session.
+<h1 align="center">claudechat</h1>
+
+<p align="center">Your Claude Code sessions on your phone, through Telegram or Matrix (Element X).</p>
+
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-dea584?logo=rust&logoColor=black">
+  <img alt="Windows" src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows&logoColor=white">
+  <img alt="Telegram" src="https://img.shields.io/badge/Telegram-supported-26A5E4?logo=telegram&logoColor=white">
+  <img alt="Matrix" src="https://img.shields.io/badge/Matrix-Element%20X-000000?logo=matrix&logoColor=white">
+  <img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-channel-555555">
+  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
+</p>
+
+claudechat links Claude Code on your PC to a chat app you own: one general chat for Claude Code as a whole, plus one chat per session.
 
 ## What you get on the phone
 
-- **Claude Chat**: a small background Claude Code (Sonnet, no plugins, no window) for quick
-  questions, the state of Claude Code, and opening or closing sessions: "abre una sesión nueva en
-  `C:\...\proyecto`", "continúa la última en okun", "cierra okun", "¿qué sesiones hay?". It finds
-  folders from your memories when you only name the project, and asks before creating a folder.
-  Turn it on or off from the claudechat icon in the Windows notification area.
-- When it opens a session, a new Warp tab starts `claude --dangerously-skip-permissions` (`-c` /
-  `-r <id>` if asked). claudechat accepts Claude Code's startup questions itself (trust a new
-  folder, development channels); if the session has not connected after 2 minutes, Claude Chat's
-  room gets its screen. Warp is opened through Explorer, so a Warp started this way gets your
-  normal environment, not Claude Chat's. If Warp does not respond, Claude Chat can open the
-  session in a plain console window instead.
-- **Claude · <folder>**: one room per session. Everything that session says, its permission prompts
-  (`y <code>` / `n <code>`) and its "waiting for you" notices go there and nowhere else.
-- Sessions opened from the phone work in away mode: they answer only on the phone and write nothing
-  in the terminal. Tell any other session "no tengo acceso al computador" to switch it.
-- Claude Code commands: a message starting with `/` is typed into the session's terminal. If it
-  opens a menu (`/model`, `/config`...), the menu arrives numbered with the cursor marked (→).
-  Answer with the option's number (`2`, `dos`), or keys: `ar`/`ab` (arriba/abajo), `iz`/`de`,
-  `enter`, `esc`, several in one message (`ab ab enter`), typed or spoken. Those answers never
-  reach Claude: if the menu already closed they are dropped with a notice, and keys after the one
-  that closed it are not pressed. Screens that only show information (`/usage`, `/status`,
-  `/stats`, `/cost`, `/help`) arrive as text once loaded and are then closed with Esc, since
-  Claude answers nothing while one is open.
-- Messages are handled once each: after the PC sleeps or loses the network, the Matrix sync
-  resumes where it stopped instead of handing back old messages.
-- Voice messages are transcribed on the PC (Whisper large-v3-turbo on the GPU, claudeTalk's model)
-  and reach Claude as text; the audio is deleted after 10 minutes unless you ask to keep it.
-- Files: small ones arrive inside the chat, big ones as a Google Drive link. Files you send are
-  saved in the session's folder.
+- **Claude Chat**: a small background Claude Code (Sonnet, no window) for quick questions, the state of Claude Code, and opening or closing sessions ("open a new session in `C:\...\project`", "continue the last one", "close okun", "what sessions are there?"). Turn it on or off from the tray icon.
+- **One chat per session**: Telegram uses a topic per session in your private chat with the bot (without topics, sessions share the chat with a `[name]` prefix and you answer by replying to a message). Matrix uses one encrypted room per session.
+- **Permission prompts** answered from the phone: `y <code>` / `n <code>`.
+- **Slash commands**: a message starting with `/` is typed into the session terminal. Menus (`/model`, `/config`) arrive numbered; answer with the number or keys (`ab ab enter`). `!pantalla` shows the terminal.
+- **Phone commands**: `!ayuda` (or `/start`, `ayuda`) lists everything; `!pantalla` shows the end of the session terminal; `activate` / `deactivate` in Claude Chat turn it on or off. A mistyped command gets a suggestion ("¿Quisiste decir !pantalla?") instead of reaching Claude, and a permission answer with a wrong code lists the pending ones. In the Claude Chat room only `/clear` (or `/new`) works: it starts a new conversation.
+- **Voice notes** transcribed locally with Whisper (GPU through Vulkan) and delivered to Claude as text.
+- **Files both ways**: small files inside the chat, bigger ones through Google Drive.
+- **Phone-opened sessions** start `claude --dangerously-skip-permissions` in Warp, or in a console window if Warp is missing, and accept Claude Code's startup questions.
+
+## Quick start
+
+Requirements: Windows 10/11 x64, Claude Code, and a GPU driver with Vulkan (`vulkan-1.dll`, shipped with NVIDIA, AMD and Intel drivers).
+
+1. Download `claudechat-windows-x64.zip` from the Releases page of `nx01-600/claudechat` (private repo), or run `gh release download -R nx01-600/claudechat`.
+2. Extract it.
+3. In PowerShell, run `.\claudechat.exe setup`.
+4. Follow the prompts: pick Telegram or Matrix and enter the bot details ([Telegram](docs/telegram.md), [Element X](docs/element-x.md)).
+5. Open a new PowerShell window and run `claude`. The session appears on your phone.
+
+Run `claudechat doctor` to see what is missing.
+
+## Telegram setup
+
+1. In Telegram, message `@BotFather`, send `/newbot`, choose a name, and copy the token.
+2. Run `claudechat setup`, choose `1`, paste the token.
+3. Send any message to your bot; setup reads your numeric id and asks you to confirm.
+
+Optional: set `TELEGRAM_CHAT_ID` to a forum supergroup (bot as admin with Manage Topics). Details and limits in [docs/telegram.md](docs/telegram.md).
+
+## Matrix / Element X setup
+
+1. Create two matrix.org accounts: yours and the bot's.
+2. Run `claudechat setup`, choose `2`, enter the bot user, its password and your account.
+3. Start a session and accept the room invites in Element X.
+
+Step by step in [docs/element-x.md](docs/element-x.md).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `claudechat setup` | First-time setup: pick the chat app, enter the bot details, install, turn on |
+| `claudechat doctor` | Check what is set up and what is missing |
+| `claudechat on` | Install and add the channel to every `claude` (PowerShell) |
+| `claudechat off` | Undo `on` and stop the daemon |
+| `claudechat hub on\|off` | Turn Claude Chat on or off (same as the tray icon) |
+| `claudechat status` | Whether the daemon runs and which sessions are online |
+| `claudechat install` | Copy this build to `~/.claudechat/bin` and refresh its configs |
+| `claudechat restart` | Stop the daemon; open sessions start the new build within seconds |
+
+Internal commands: `daemon`, `spawn-daemon`, `mcp`, `start`, `accept`, `type`, `keys`, `screen`, `answer`, `watch`, `hook`.
 
 ## How it works
 
-Two Rust binaries in `~/.claudechat/bin`:
+```mermaid
+flowchart LR
+  Phone[Phone: Telegram / Element X] <--> D[claudechat daemon]
+  D <-->|named pipe| M1[mcp shim - session 1]
+  D <-->|named pipe| M2[mcp shim - session 2]
+  D <--> H[Claude Chat hub: claude -p]
+  T[tray icon] --> D
+  M1 --- C1[claude]
+  M2 --- C2[claude]
+```
 
-| Part | What it does |
+| Part | Role |
 |---|---|
-| `claudechat daemon` | Matrix bridge: one login, one end-to-end encrypted device, rooms, routing, Whisper, and the Claude Chat process (`claude -p`, stream-json). Runs while the tray or sessions are open, or Claude Chat is on |
+| `claudechat daemon` | The chat bridge: login, rooms or topics, routing, Whisper, and the Claude Chat process (`claude -p`, stream-json). Runs while the tray or sessions are open |
 | `claudechat mcp` | Channel server Claude Code starts in each session; talks to the daemon over a named pipe |
-| `claudechat start` | What a Warp tab opened from the phone runs: `claude` with the channels, accepting the startup questions |
-| `claudechat hook` | Forwards idle notifications to the daemon |
-| `claudechat-tray` | Notification-area icon: Claude Chat on/off; starts with Windows and keeps the daemon up, so `activate` works from the phone |
+| Claude Chat hub | Headless Claude Code (Sonnet) that answers general questions and opens or closes sessions |
+| `claudechat start` / `hook` | Launch `claude` with the channels from the phone; forward "Claude is waiting" notices |
+| `claudechat-tray` | Notification-area icon: Claude Chat on/off; starts with Windows and keeps the daemon up |
 
-`claudechat on` installs a `claude` function in the PowerShell profile that adds the claudechat and
-claudeconnect channels to interactive sessions, and accepts the development-channels notice in
-the background (`claudechat accept`); trust questions for new folders are still yours. `claude -p`,
-`claude mcp ...` and similar pass through untouched.
+`claudechat on` adds a `claude` function to your PowerShell profile that attaches the channels to interactive sessions. `claude -p`, `claude mcp ...` and similar pass through untouched. `claudechat off` removes it.
 
-## Setup
+## Configuration
 
-1. Element X on the phone; your account and a bot account on matrix.org.
-2. wallenv globals: `MATRIX_BOT_USER`, `MATRIX_BOT_PASSWORD`, `MATRIX_OWNER` (`@you:matrix.org`).
-   Optional: `MATRIX_HOMESERVER_URL`, `MATRIX_BOT_RECOVERY_KEY`.
-3. rclone remote `gdrive` (`rclone config create gdrive drive scope=drive.file`).
-4. Warp, ffmpeg on PATH, and claudeTalk's Whisper model in `%LOCALAPPDATA%\claudeTalk\models`
-   (or set `CLAUDECHAT_WHISPER_MODEL`).
-5. `cd rs && build.cmd cargo build --release && C:\ccb\release\claudechat.exe on` (whisper.cpp needs
-   MSVC, CMake, Ninja, LLVM and the Vulkan SDK; `build.cmd` sets them up).
-6. Accept the room invites in Element X.
+`claudechat setup` writes `~/.claudechat/config.env` (`KEY=VALUE`). Environment variables, for example from wallenv, override it.
 
-`claudechat off` removes the profile function, the tray and stops the daemon.
-`claudechat hub on|off` is the tray switch from a terminal; writing `activate` or `deactivate` in the
-Claude Chat room does the same from the phone. `claudechat status` lists sessions.
-Logs: `~/.claudechat/daemon.log`.
+| Key | Meaning |
+|---|---|
+| `CLAUDECHAT_TRANSPORT` | `telegram` (default) or `matrix` |
+| `TELEGRAM_BOT_TOKEN` | Token from BotFather |
+| `TELEGRAM_OWNER_ID` | Your numeric Telegram id; the only one obeyed |
+| `TELEGRAM_CHAT_ID` | Optional forum supergroup id instead of the private chat |
+| `MATRIX_BOT_USER` | Bot account |
+| `MATRIX_BOT_PASSWORD` | Bot password |
+| `MATRIX_OWNER` | Your Matrix id, `@you:matrix.org` |
+| `MATRIX_HOMESERVER_URL` | Homeserver (default `https://matrix.org`) |
+| `MATRIX_BOT_RECOVERY_KEY` | Optional recovery key to verify the bot's device |
+| `CLAUDECHAT_WHISPER_MODEL` | Path to a ggml Whisper model |
+| `CLAUDECHAT_HOME` | Data folder (default `~/.claudechat`) |
+
+Optional extras: Warp; claudeconnect (cross-PC session messaging, its channel is added only if installed); an rclone remote named `gdrive` for files over 8 MB; ffmpeg plus a Whisper model for voice (claudeTalk's `ggml-large-v3-turbo-q8_0.bin` in `%LOCALAPPDATA%\claudeTalk\models`, or `CLAUDECHAT_WHISPER_MODEL`).
+
+## Security
+
+- Telegram bot chats are not end-to-end encrypted: Telegram's servers can read them. Matrix rooms are end-to-end encrypted.
+- Only the owner's numeric Telegram id or Matrix id is obeyed; everything else is ignored.
+- Sessions opened from the phone run with `--dangerously-skip-permissions`, so anyone who controls your chat account controls that session.
+- `config.env` keeps the bot token or password in plain text inside your user profile.
+- Telegram support is new and was tested against a mock Bot API, not yet against real Telegram.
+
+## Troubleshooting
+
+- Run `claudechat doctor`: each `[fix]` line names the remedy.
+- Read the log at `~/.claudechat/daemon.log`.
+- `claudechat status` shows the daemon and online sessions; `claudechat restart` restarts it.
+- No voice transcription: check ffmpeg on PATH and the Whisper model path.
+
+## Build from source
+
+Needs MSVC, CMake, Ninja, LLVM and the Vulkan SDK; `rs/build.cmd` sets them up.
+
+```
+cd rs
+build.cmd cargo build --release
+```
+
+The binary is `C:\ccb\release\claudechat.exe`.
 
 ## Tests
 
-`cd rs && build.cmd cargo test --release`.
+```
+cd rs
+build.cmd cargo test --release
+```
 
 ## Credits
 
-The channel design started from Claude-Matrix-Channel by Bakhtarian (Apache-2.0); see NOTICE.
+The channel design started from [Claude-Matrix-Channel](https://github.com/Bakhtarian/Claude-Matrix-Channel) by Bakhtarian (Apache-2.0); see [NOTICE](NOTICE). The current Rust implementation was rewritten from scratch.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

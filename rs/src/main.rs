@@ -1,22 +1,27 @@
 #![recursion_limit = "256"]
-//! claudechat: talk to your Claude Code sessions from your phone through Matrix.
+//! claudechat: talk to your Claude Code sessions from your phone through Telegram or Matrix.
 
+mod chat;
 mod daemon;
 mod drive;
 mod hub;
 mod ipc;
 mod launch;
+mod matrix;
 mod mcp;
 mod paths;
 mod router;
 mod setup;
 mod stt;
+mod telegram;
 
 use std::io::Read;
 use std::time::Duration;
 
-const HELP: &str = "claudechat - Claude Code sessions in your phone (Matrix / Element X)
+const HELP: &str = "claudechat - Claude Code sessions in your phone (Telegram, or Matrix / Element X)
 
+  claudechat setup    first-time setup: pick the chat app, enter the bot's details, install, turn on
+  claudechat doctor   check what is set up and what is missing
   claudechat on       install and add the channel to every `claude` (PowerShell)
   claudechat off      undo `on` and stop the daemon
   claudechat hub on|off  turn Claude Chat (the background session the phone talks to) on or off
@@ -26,7 +31,8 @@ const HELP: &str = "claudechat - Claude Code sessions in your phone (Matrix / El
   claudechat restart  stop the daemon; open sessions start the new build within seconds
 
 Used internally:
-  claudechat daemon   the Matrix bridge, alive while sessions are open (run through `wallenv run --`)
+  claudechat daemon   the chat bridge, alive while sessions are open
+  claudechat spawn-daemon  start the daemon in the background (wallenv or config.env)
   claudechat mcp      the channel server Claude Code starts in each session
   claudechat start    run claude (-c / -r id) with the channels, accepting the startup questions
   claudechat accept   accept the development-channels notice in the console of <pid> (the
@@ -114,9 +120,20 @@ async fn main() -> anyhow::Result<()> {
         "on" => setup::on().await,
         "off" => setup::off().await,
         "install" => setup::install(),
-        _ => {
+        "setup" => setup::wizard().await,
+        "doctor" => setup::doctor().await,
+        "spawn-daemon" => setup::spawn_daemon(),
+        "" | "help" | "-h" | "--help" => {
             println!("{HELP}");
             Ok(())
+        }
+        other => {
+            let known = ["setup", "doctor", "on", "off", "hub", "status", "install", "restart", "help"];
+            match router::suggest(other, &known) {
+                Some(s) => eprintln!("Unknown command `{other}`. Did you mean `claudechat {s}`?"),
+                None => eprintln!("Unknown command `{other}`. Run `claudechat help` to see the commands."),
+            }
+            std::process::exit(2);
         }
     }
 }
