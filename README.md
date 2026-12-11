@@ -34,7 +34,7 @@ claudechat links Claude Code on your PC to a chat app you own: one general chat 
 
 Requirements: Windows 10/11 x64, Claude Code, and a GPU driver with Vulkan (`vulkan-1.dll`, shipped with NVIDIA, AMD and Intel drivers). The zip carries the Visual C++ runtime DLLs, so nothing else needs installing.
 
-1. Download `claudechat-windows-x64.zip` from the Releases page of `nx01-600/claudechat` (private repo), or run `gh release download -R nx01-600/claudechat`.
+1. Download `claudechat-windows-x64.zip` from the [latest release](https://github.com/nx01-600/claudechat/releases/latest).
 2. Extract it.
 3. In PowerShell, run `.\claudechat.exe setup`.
 4. Follow the prompts: pick Telegram or Matrix and enter the bot details ([Telegram](docs/telegram.md), [Element X](docs/element-x.md)).
