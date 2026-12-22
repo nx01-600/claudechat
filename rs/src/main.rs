@@ -114,7 +114,7 @@ async fn main() -> anyhow::Result<()> {
         "transcribe" => {
             let file = std::env::args().nth(2).unwrap_or_default();
             let t = std::time::Instant::now();
-            println!("{}\n({} ms)", stt::Stt::new().transcribe(file.as_ref())?, t.elapsed().as_millis());
+            println!("{}\n({} ms)", stt::Stt::new().transcribe(file.as_ref(), &[])?, t.elapsed().as_millis());
             Ok(())
         }
         "on" => setup::on().await,

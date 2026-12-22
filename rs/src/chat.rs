@@ -191,6 +191,13 @@ impl Chat {
         }
     }
 
+    /// Mark the owner's message as read: Claude has it. Telegram has no read receipts for bots.
+    pub async fn read(&self, room: &str, id: &str) {
+        if let Chat::Matrix(m) = self {
+            m.read(room, id).await;
+        }
+    }
+
     pub async fn send_file(&self, room: &str, path: &str, caption: &str) -> anyhow::Result<()> {
         match self {
             Chat::Matrix(m) => m.send_file(room, path, caption).await,

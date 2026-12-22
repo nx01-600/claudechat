@@ -1,6 +1,6 @@
 [package]
 name = "claudechat"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 [[bin]]
@@ -11,8 +11,8 @@ path = "src/bin/tray.rs"
 tray-icon = "0.21"
 anyhow = "1.0.104"
 dirs = "7.0.0"
-libsqlite3-sys = { version = "0.38", features = ["bundled"] }
-matrix-sdk = "0.19"
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
+matrix-sdk = "0.21"
 mime = "0.3"
 rand = "0.10.3"
 # Telegram Bot API (already in the tree through matrix-sdk, same TLS).

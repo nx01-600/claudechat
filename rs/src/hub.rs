@@ -14,7 +14,8 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::paths;
 
-pub const MODEL: &str = "claude-sonnet-5-5";
+/// The alias, so Claude Code always picks the latest Sonnet (5.6 today).
+pub const MODEL: &str = "sonnet";
 
 const PROMPT: &str = r#"You are Claude Chat, the owner's line to Claude Code on their Windows PC, used from their phone (a Telegram or Element X chat) while they are away from the computer. Every user message comes from the phone. Your final answer of each turn is sent to the phone as is: keep it short, plain text, short lines, no markdown tables or headings. Answer in the owner's language (usually Spanish).
 

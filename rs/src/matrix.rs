@@ -12,6 +12,7 @@ use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::Room;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
 use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent};
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
@@ -103,6 +104,7 @@ impl Matrix {
 
         client.add_event_handler_context(Handler { owner: owner.clone(), me, tx });
         client.add_event_handler(on_room_message);
+        client.add_event_handler(on_undecrypted);
         // Accept nothing else: the bot only lives in rooms it created.
 
         let sync_client = client.clone();
@@ -192,6 +194,15 @@ impl Matrix {
         }
     }
 
+    pub async fn read(&self, room: &str, id: &str) {
+        use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+        use matrix_sdk::ruma::events::receipt::ReceiptThread;
+        let (Some(room), Ok(id)) = (self.get(room), matrix_sdk::ruma::OwnedEventId::try_from(id)) else { return };
+        if let Err(e) = room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, id).await {
+            log(format!("read receipt failed: {e}"));
+        }
+    }
+
     pub async fn send_file(&self, room: &str, path: &str, caption: &str) -> anyhow::Result<()> {
         use matrix_sdk::attachment::AttachmentConfig;
         use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
@@ -241,6 +252,36 @@ async fn on_room_message(ev: OriginalSyncRoomMessageEvent, room: Room, Ctx(h): C
         kind,
         file,
         reply_to,
+    });
+}
+
+/// A message whose key has not arrived yet (common after a network cut). The SDK never hands it
+/// over again, so it was lost without a trace: fetch it until it decrypts, then handle it as new.
+async fn on_undecrypted(ev: OriginalSyncRoomEncryptedEvent, room: Room, Ctx(h): Ctx<Handler>) {
+    if ev.sender != h.owner {
+        return;
+    }
+    log(format!("cannot decrypt {} yet, waiting for its key", ev.event_id));
+    // In the background: the key arrives through the same sync that is waiting for this handler.
+    tokio::spawn(async move {
+        for wait in [2, 5, 10, 20, 30] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let Ok(found) = room.load_or_fetch_event(&ev.event_id, None).await else { continue };
+            if found.kind.is_utd() {
+                continue;
+            }
+            log(format!("{} decrypted late", ev.event_id));
+            // Anything but a message (a reaction) does not parse as one: nothing to do.
+            if let Ok(m) = found.raw().deserialize_as_unchecked::<OriginalSyncRoomMessageEvent>() {
+                on_room_message(m, room, Ctx(h)).await;
+            }
+            return;
+        }
+        log(format!("gave up decrypting {}", ev.event_id));
+        let text = "Me llegó un mensaje tuyo que no pude descifrar. Reenvíalo, por favor.";
+        if let Err(e) = room.send(RoomMessageEventContent::text_plain(text)).await {
+            log(format!("send failed, message lost: {e}"));
+        }
     });
 }
 

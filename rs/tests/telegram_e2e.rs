@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, Notify};
 
 const OWNER: i64 = 42;
 const TOPIC: i64 = 77;
+/// How long the fake API takes to find a file.
+const SLOW_FILE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Fake {
@@ -51,6 +53,10 @@ async fn answer(method: &str, body: Value, (fake, notify): &Shared) -> Value {
                 let _ = tokio::time::timeout(Duration::from_secs(wait), notify.notified()).await;
                 waited = true;
             }
+        }
+        "getFile" => {
+            tokio::time::sleep(SLOW_FILE).await;
+            json!({"file_path": "x"})
         }
         "createForumTopic" => json!({"message_thread_id": TOPIC, "name": body["name"]}),
         "sendMessage" | "sendDocument" | "sendPhoto" => {
@@ -232,10 +238,31 @@ async fn telegram_daemon_and_session() {
     let reply = wait_call(&shared, |m, b| m == "sendMessage" && b["text"] == "listo").await;
     assert_eq!((reply["message_thread_id"].as_i64(), reply["disable_notification"].as_bool()), (Some(TOPIC), Some(false)));
 
+    // A slow file in the topic must not hold back the main chat (checked below).
+    let mut file = msg(OWNER, "", Some(TOPIC));
+    file.as_object_mut().unwrap().remove("text");
+    file["document"] = json!({"file_id": "f1", "file_name": "a.txt"});
+    file["caption"] = json!("mira esto");
+    push(&shared, file).await;
+    wait_call(&shared, |m, _| m == "getFile").await;
+    let start = std::time::Instant::now();
+
     // The main chat is Claude Chat: switched off here, so the daemon says so there.
     push(&shared, msg(OWNER, "qué sesiones hay?", None)).await;
     let off = wait_call(&shared, |m, b| m == "sendMessage" && b["text"].as_str().is_some_and(|t| t.contains("apagado"))).await;
     assert!(off.get("message_thread_id").is_none());
+    assert!(start.elapsed() < SLOW_FILE - Duration::from_secs(1), "one chat waited for another's file");
+    let line = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let l = out.next_line().await.unwrap().unwrap();
+            if l.contains("notifications/claude/channel") {
+                break l;
+            }
+        }
+    })
+    .await
+    .expect("the file never reached the session");
+    assert!(line.contains("mira esto"), "{line}");
 
     // A stranger never got an answer of any kind.
     assert!(!shared.0.lock().await.calls.iter().any(|(_, b)| b["text"].as_str().is_some_and(|t| t.contains("soy otro"))));

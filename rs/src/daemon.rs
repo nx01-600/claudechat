@@ -306,7 +306,8 @@ async fn voice(state: &State, file: Option<&Attachment>, meta: &mut Map<String, 
     let path = save_attachment(state, paths::home().join("audio"), file).await?;
     let stt = state.stt.clone();
     let p = path.clone();
-    let text = tokio::task::spawn_blocking(move || stt.transcribe(&p)).await.ok().map(|r| r.map_err(|e| format!("{e:#}")));
+    let names: Vec<String> = state.sessions.lock().await.iter().map(|s| s.name.clone()).collect();
+    let text = tokio::task::spawn_blocking(move || stt.transcribe(&p, &names)).await.ok().map(|r| r.map_err(|e| format!("{e:#}")));
     let p = path.clone();
     tokio::spawn(async move {
         tokio::time::sleep(AUDIO_KEEP).await;
@@ -323,6 +324,16 @@ async fn voice(state: &State, file: Option<&Attachment>, meta: &mut Map<String, 
         }
         None => "(audio que no pude transcribir)".into(),
     })
+}
+
+/// Voice messages whose AUDIO_KEEP timer died with an earlier daemon.
+fn clean_audio() {
+    for e in std::fs::read_dir(paths::home().join("audio")).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > AUDIO_KEEP));
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// One shim, `claudechat start`, hook or control client connected over the pipe.
@@ -493,12 +504,25 @@ pub async fn run() -> anyhow::Result<()> {
         seen: Default::default(),
     });
     state.save_rooms().await;
+    clean_audio();
 
-    // The owner's messages, one at a time and in order (menu keys must be pressed in order).
+    // The owner's messages: in order within a room (menu keys must be pressed in order), but a
+    // long voice note or download in one room does not hold back the others.
     let st = state.clone();
     tokio::spawn(async move {
+        let mut queues: HashMap<String, mpsc::UnboundedSender<Inbound>> = HashMap::new();
         while let Some(m) = in_rx.recv().await {
-            on_message(&st, m).await;
+            let q = queues.entry(m.room.clone()).or_insert_with(|| {
+                let (tx, mut rx) = mpsc::unbounded_channel::<Inbound>();
+                let st = st.clone();
+                tokio::spawn(async move {
+                    while let Some(m) = rx.recv().await {
+                        on_message(&st, m).await;
+                    }
+                });
+                tx
+            });
+            let _ = q.send(m);
         }
     });
 
@@ -696,7 +720,10 @@ async fn on_message(state: &Arc<State>, ev: Inbound) {
     }
     // The quote goes on after the menu check, so a reply "2" to a menu still picks option 2.
     let content = crate::chat::with_reply(content, ev.reply_to.as_deref());
-    if !state.deliver(&session, content, meta).await {
+    if state.deliver(&session, content, meta).await {
+        state.chat.read(&room_id, &ev.id).await;
+    } else {
+        log(format!("message for {session} not delivered: the session is not open"));
         let how = if crate::hub::is_on() { "Pídele a Claude Chat que la abra." } else { "Escribe activate en Claude Chat y pídele que la abra." };
         state.post(&room_id, &format!("La sesión {session} no está abierta. {how}"), true).await;
     }
@@ -840,6 +867,7 @@ async fn to_hub(state: &State, room_id: &str, body: String, ev: &Inbound, mut me
     let text = crate::chat::with_reply(text, ev.reply_to.as_deref());
     for _ in 0..2 {
         if state.hub.send(&text).await.is_ok() {
+            state.chat.read(room_id, &ev.id).await;
             return;
         }
         // Not running yet (or it died): the tick restarts it within seconds.

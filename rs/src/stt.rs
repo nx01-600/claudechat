@@ -42,6 +42,17 @@ fn pick_gpu() -> i32 {
     0
 }
 
+/// Whisper's initial prompt: the words it otherwise hears as "Cloud", "Sony" or "club de chat".
+fn vocabulary(names: &[String]) -> String {
+    let mut s = String::from("Claude, Claude Code, claudechat, claudeTalk, claudeconnect, Claude Chat, Sonnet 5.6, Opus, Haiku, Fable, Anthropic, GitHub, commit, deploy, Supabase, Roblox Studio, Rust");
+    for n in names {
+        s.push_str(", ");
+        s.extend(n.chars().filter(|c| *c != '\0'));
+    }
+    s.push('.');
+    s
+}
+
 struct Inner {
     ctx: Option<WhisperContext>,
     last_use: Instant,
@@ -68,7 +79,8 @@ impl Stt {
     }
 
     /// Blocking: decode with ffmpeg, then run Whisper. Call from spawn_blocking.
-    pub fn transcribe(&self, audio: &Path) -> anyhow::Result<String> {
+    /// `names`: open sessions, so Whisper spells them right.
+    pub fn transcribe(&self, audio: &Path, names: &[String]) -> anyhow::Result<String> {
         let pcm = decode(audio)?;
         let mut g = self.0.lock().unwrap();
         if g.ctx.is_none() {
@@ -92,6 +104,7 @@ impl Stt {
         p.set_print_special(false);
         p.set_print_timestamps(false);
         p.set_suppress_blank(true);
+        p.set_initial_prompt(&vocabulary(names));
         state.full(p, &pcm)?;
         let text: String = state.as_iter().map(|s| s.to_string()).collect();
         g.last_use = Instant::now();
