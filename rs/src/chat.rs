@@ -74,9 +74,9 @@ pub fn with_reply(body: String, reply_to: Option<&str>) -> String {
     }
 }
 
-/// "telegram" or "matrix": CLAUDECHAT_TRANSPORT, else Telegram when its bot token is set.
+/// "telegram" or "matrix": REMOTEAGENT_TRANSPORT, else Telegram when its bot token is set.
 pub fn transport() -> String {
-    match paths::setting("CLAUDECHAT_TRANSPORT") {
+    match paths::setting("REMOTEAGENT_TRANSPORT") {
         Some(t) => t.to_lowercase(),
         None if paths::setting("TELEGRAM_BOT_TOKEN").is_some() => "telegram".into(),
         None => "matrix".into(),
@@ -167,7 +167,7 @@ impl Chat {
         })
     }
 
-    /// Who the daemon is in the app (for `claudechat status`).
+    /// Who the daemon is in the app (for `remoteagent status`).
     pub fn me(&self) -> String {
         match self {
             Chat::Matrix(m) => m.me(),

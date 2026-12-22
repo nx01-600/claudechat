@@ -202,8 +202,8 @@ pub fn tapped(update: &Value, owner: i64, chat: i64, sent: &VecDeque<(i64, Strin
 
 impl Telegram {
     pub async fn connect(tx: mpsc::UnboundedSender<Inbound>) -> anyhow::Result<Telegram> {
-        let token = paths::setting("TELEGRAM_BOT_TOKEN").context("TELEGRAM_BOT_TOKEN is not set: run `claudechat setup`")?;
-        let owner: i64 = paths::setting("TELEGRAM_OWNER_ID").context("TELEGRAM_OWNER_ID is not set: run `claudechat setup`")?.parse().context("TELEGRAM_OWNER_ID must be a number")?;
+        let token = paths::setting("TELEGRAM_BOT_TOKEN").context("TELEGRAM_BOT_TOKEN is not set: run `remoteagent setup`")?;
+        let owner: i64 = paths::setting("TELEGRAM_OWNER_ID").context("TELEGRAM_OWNER_ID is not set: run `remoteagent setup`")?.parse().context("TELEGRAM_OWNER_ID must be a number")?;
         let chat: i64 = match paths::setting("TELEGRAM_CHAT_ID") {
             Some(c) => c.parse().context("TELEGRAM_CHAT_ID must be a number")?,
             None => owner,
@@ -401,7 +401,7 @@ impl Telegram {
     }
 }
 
-/// `claudechat setup` for Telegram: check the token, then wait for the owner's first message to
+/// `remoteagent setup` for Telegram: check the token, then wait for the owner's first message to
 /// learn their id. Returns (bot username, owner id, owner's name).
 pub async fn discover_owner(token: &str) -> anyhow::Result<(String, i64, String)> {
     let api = Api::new(token);
@@ -432,7 +432,7 @@ pub async fn discover_owner(token: &str) -> anyhow::Result<(String, i64, String)
 
 /// Greets the owner once setup is done.
 pub async fn hello(token: &str, owner: i64) -> anyhow::Result<()> {
-    Api::new(token).call("sendMessage", json!({"chat_id": owner, "text": "claudechat conectado. Este chat es Claude Chat: pídele abrir, cerrar o listar sesiones de Claude Code. Cada sesión tendrá su propio tema. Escribe !ayuda para ver los comandos."})).await?;
+    Api::new(token).call("sendMessage", json!({"chat_id": owner, "text": "remoteagent conectado. Este chat es Claude Chat: pídele abrir, cerrar o listar sesiones de Claude Code. Cada sesión tendrá su propio tema. Escribe !ayuda para ver los comandos."})).await?;
     Ok(())
 }
 

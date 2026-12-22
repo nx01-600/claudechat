@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- claudechat is now **remoteagent**: the command, the data folder (`~/.remoteagent`), the settings (`REMOTEAGENT_*`) and the repository.
+- `remoteagent install` moves an existing claudechat install over, once: login, chats, settings, PowerShell profile, PATH and tray icon.
+
 ## 0.2.1
 
 - Claude Chat runs on the latest Sonnet (the `sonnet` alias, Sonnet 5.6 today).

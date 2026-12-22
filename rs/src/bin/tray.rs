@@ -1,6 +1,6 @@
-//! claudechat-tray: the notification-area icon for Claude Chat (the headless hub the phone talks
-//! to). Its menu turns Claude Chat on or off; while it is on the tray keeps the claudechat daemon
-//! running (the daemon runs the hub). Starts with Windows (`claudechat install` registers it).
+//! remoteagent-tray: the notification-area icon for Claude Chat (the headless hub the phone talks
+//! to). Its menu turns Claude Chat on or off; while it is on the tray keeps the remoteagent daemon
+//! running (the daemon runs the hub). Starts with Windows (`remoteagent install` registers it).
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
@@ -11,10 +11,10 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, TrayIconBuilder};
 
 fn home() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".claudechat")
+    dirs::home_dir().unwrap_or_default().join(".remoteagent")
 }
 
-/// On unless switched off here, or claudechat as a whole is off (`claudechat off`).
+/// On unless switched off here, or remoteagent as a whole is off (`remoteagent off`).
 fn is_on() -> bool {
     !home().join("hub-off").exists() && !home().join("off").exists()
 }
@@ -25,7 +25,7 @@ fn set_on(on: bool) {
 }
 
 fn pipe_name() -> String {
-    format!(r"\\.\pipe\claudechat-{}", std::env::var("USERNAME").unwrap_or_else(|_| "user".into()))
+    format!(r"\\.\pipe\remoteagent-{}", std::env::var("USERNAME").unwrap_or_else(|_| "user".into()))
 }
 
 /// Start the daemon unless it is running.
@@ -33,8 +33,8 @@ fn ensure_daemon() {
     if std::fs::OpenOptions::new().read(true).write(true).open(pipe_name()).is_ok() {
         return;
     }
-    // `claudechat spawn-daemon` decides how (wallenv or config.env) and detaches it.
-    let mut cmd = Command::new(home().join("bin").join("claudechat.exe"));
+    // `remoteagent spawn-daemon` decides how (wallenv or config.env) and detaches it.
+    let mut cmd = Command::new(home().join("bin").join("remoteagent.exe"));
     cmd.arg("spawn-daemon");
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000 | 0x0000_0200);
@@ -65,7 +65,7 @@ fn main() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, SetTimer, TranslateMessage};
 
     // One tray per user session.
-    let name: Vec<u16> = "Local\\claudechat-tray\0".encode_utf16().collect();
+    let name: Vec<u16> = "Local\\remoteagent-tray\0".encode_utf16().collect();
     unsafe {
         CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {

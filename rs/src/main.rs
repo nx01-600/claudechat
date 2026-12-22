@@ -1,5 +1,5 @@
 #![recursion_limit = "256"]
-//! claudechat: talk to your Claude Code sessions from your phone through Telegram or Matrix.
+//! remoteagent: talk to your Claude Code sessions from your phone through Telegram or Matrix.
 
 mod chat;
 mod daemon;
@@ -9,6 +9,7 @@ mod ipc;
 mod launch;
 mod matrix;
 mod mcp;
+mod migrate;
 mod paths;
 mod router;
 mod setup;
@@ -18,31 +19,31 @@ mod telegram;
 use std::io::Read;
 use std::time::Duration;
 
-const HELP: &str = "claudechat - Claude Code sessions in your phone (Telegram, or Matrix / Element X)
+const HELP: &str = "remoteagent - Claude Code sessions in your phone (Telegram, or Matrix / Element X)
 
-  claudechat setup    first-time setup: pick the chat app, enter the bot's details, install, turn on
-  claudechat doctor   check what is set up and what is missing
-  claudechat on       install and add the channel to every `claude` (PowerShell)
-  claudechat off      undo `on` and stop the daemon
-  claudechat hub on|off  turn Claude Chat (the background session the phone talks to) on or off
-                      (same as the claudechat-tray icon)
-  claudechat status   is the daemon running, which sessions are online
-  claudechat install  copy this build to ~/.claudechat/bin and refresh its configs
-  claudechat restart  stop the daemon; open sessions start the new build within seconds
+  remoteagent setup    first-time setup: pick the chat app, enter the bot's details, install, turn on
+  remoteagent doctor   check what is set up and what is missing
+  remoteagent on       install and add the channel to every `claude` (PowerShell)
+  remoteagent off      undo `on` and stop the daemon
+  remoteagent hub on|off  turn Claude Chat (the background session the phone talks to) on or off
+                      (same as the remoteagent-tray icon)
+  remoteagent status   is the daemon running, which sessions are online
+  remoteagent install  copy this build to ~/.remoteagent/bin and refresh its configs
+  remoteagent restart  stop the daemon; open sessions start the new build within seconds
 
 Used internally:
-  claudechat daemon   the chat bridge, alive while sessions are open
-  claudechat spawn-daemon  start the daemon in the background (wallenv or config.env)
-  claudechat mcp      the channel server Claude Code starts in each session
-  claudechat start    run claude (-c / -r id) with the channels, accepting the startup questions
-  claudechat accept   accept the development-channels notice in the console of <pid> (the
+  remoteagent daemon   the chat bridge, alive while sessions are open
+  remoteagent spawn-daemon  start the daemon in the background (wallenv or config.env)
+  remoteagent mcp      the channel server Claude Code starts in each session
+  remoteagent start    run claude (-c / -r id) with the channels, accepting the startup questions
+  remoteagent accept   accept the development-channels notice in the console of <pid> (the
                       PowerShell `claude` function runs it in the background)
-  claudechat type     type text + Enter into a session's terminal (phone messages starting with /)
-  claudechat keys     press keys in a session's terminal (`keys <pid> down down enter`, menus)
-  claudechat screen   print the visible text of a session's terminal (`screen <pid>`)
-  claudechat answer   answer the open menu as the phone does (`answer <pid> 2`, `answer <pid> ab enter`)
-  claudechat watch    what the phone gets after a command: the menu, or a panel (/usage) then closed
-  claudechat hook     Notification hook: forwards \"Claude is waiting\" to the phone";
+  remoteagent type     type text + Enter into a session's terminal (phone messages starting with /)
+  remoteagent keys     press keys in a session's terminal (`keys <pid> down down enter`, menus)
+  remoteagent screen   print the visible text of a session's terminal (`screen <pid>`)
+  remoteagent answer   answer the open menu as the phone does (`answer <pid> 2`, `answer <pid> ab enter`)
+  remoteagent watch    what the phone gets after a command: the menu, or a panel (/usage) then closed
+  remoteagent hook     Notification hook: forwards \"Claude is waiting\" to the phone";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -66,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
         }
         "status" => {
             if paths::is_off() {
-                println!("claudechat is OFF");
+                println!("remoteagent is OFF");
             }
             match tokio::time::timeout(Duration::from_secs(3), ipc::oneshot(&ipc::Msg::Status, true)).await {
                 Ok(Ok(Some(ipc::Msg::Info { text }))) => println!("daemon: {text}"),
@@ -81,17 +82,17 @@ async fn main() -> anyhow::Result<()> {
         }
         "start" => launch::start(std::env::args().skip(2).collect()).await,
         "accept" => {
-            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat accept <pid>"))?;
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: remoteagent accept <pid>"))?;
             launch::accept_startup(pid, false).await;
             Ok(())
         }
         "hub" => setup::hub(std::env::args().nth(2).as_deref()),
         "type" => {
-            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat type <pid> <text>"))?;
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: remoteagent type <pid> <text>"))?;
             launch::type_into(pid, &std::env::args().nth(3).unwrap_or_default())
         }
         "keys" | "screen" => {
-            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat {cmd} <pid>"))?;
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: remoteagent {cmd} <pid>"))?;
             if cmd == "keys" {
                 return launch::keys_into(pid, &std::env::args().skip(3).collect::<Vec<_>>().join(" "));
             }
@@ -100,14 +101,14 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         "answer" => {
-            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat answer <pid> <2 | ab ab enter | esc>"))?;
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: remoteagent answer <pid> <2 | ab ab enter | esc>"))?;
             let text = std::env::args().skip(3).collect::<Vec<_>>().join(" ");
             let input = launch::parse_input(&text).ok_or_else(|| anyhow::anyhow!("not a menu answer: {text}"))?;
             println!("{}", launch::act(pid, input).await?);
             Ok(())
         }
         "watch" => {
-            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: claudechat watch <pid>"))?;
+            let pid: u32 = std::env::args().nth(2).and_then(|p| p.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: remoteagent watch <pid>"))?;
             println!("{}", launch::watch_menu(pid).await.unwrap_or_else(|| "no menu or panel within a minute".into()));
             Ok(())
         }
@@ -130,8 +131,8 @@ async fn main() -> anyhow::Result<()> {
         other => {
             let known = ["setup", "doctor", "on", "off", "hub", "status", "install", "restart", "help"];
             match router::suggest(other, &known) {
-                Some(s) => eprintln!("Unknown command `{other}`. Did you mean `claudechat {s}`?"),
-                None => eprintln!("Unknown command `{other}`. Run `claudechat help` to see the commands."),
+                Some(s) => eprintln!("Unknown command `{other}`. Did you mean `remoteagent {s}`?"),
+                None => eprintln!("Unknown command `{other}`. Run `remoteagent help` to see the commands."),
             }
             std::process::exit(2);
         }

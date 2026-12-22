@@ -10,15 +10,15 @@ use tokio::process::Command;
 
 #[tokio::test]
 async fn shim_talks_to_daemon() {
-    let pipe = format!(r"\\.\pipe\claudechat-test-{}", std::process::id());
+    let pipe = format!(r"\\.\pipe\remoteagent-test-{}", std::process::id());
     let server = ServerOptions::new().first_pipe_instance(true).create(&pipe).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudechat"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_remoteagent"))
         .arg("mcp")
-        .env("CLAUDECHAT_PIPE", &pipe)
+        .env("REMOTEAGENT_PIPE", &pipe)
         .env("CLAUDE_PROJECT_DIR", r"C:\x\Okun Web")
         // Leaked from the hub (a Warp it started): must not turn a session into the hub.
-        .env("CLAUDECHAT_HUB", "1")
+        .env("REMOTEAGENT_HUB", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

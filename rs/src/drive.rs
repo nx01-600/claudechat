@@ -8,7 +8,7 @@ use tokio::process::Command;
 const DEFAULT_DIR: &str = "gdrive:Claude/Archivos compartidos";
 
 fn rclone() -> anyhow::Result<PathBuf> {
-    if let Ok(p) = std::env::var("CLAUDECHAT_RCLONE") {
+    if let Ok(p) = std::env::var("REMOTEAGENT_RCLONE") {
         return Ok(p.into());
     }
     let exe = if cfg!(windows) { "rclone.exe" } else { "rclone" };
@@ -29,7 +29,7 @@ fn rclone() -> anyhow::Result<PathBuf> {
             }
         }
     }
-    bail!("rclone not found (install it or set CLAUDECHAT_RCLONE)")
+    bail!("rclone not found (install it or set REMOTEAGENT_RCLONE)")
 }
 
 /// "20261102-153000-informe.pdf": a timestamp prefix so uploads never overwrite each other.
@@ -43,7 +43,7 @@ pub async fn share(file: &Path) -> anyhow::Result<String> {
         bail!("not a file: {}", file.display());
     }
     let rclone = rclone()?;
-    let dir = std::env::var("CLAUDECHAT_DRIVE_DIR").unwrap_or_else(|_| DEFAULT_DIR.into());
+    let dir = std::env::var("REMOTEAGENT_DRIVE_DIR").unwrap_or_else(|_| DEFAULT_DIR.into());
     let stamp = chrono_stamp();
     let dest = format!("{dir}/{}", remote_name(file, &stamp));
     let out = Command::new(&rclone).arg("copyto").arg(file).arg(&dest).arg("-q").output().await.context("running rclone")?;

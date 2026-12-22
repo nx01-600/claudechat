@@ -56,7 +56,7 @@ struct State {
     perms: Mutex<HashMap<String, String>>,
     /// names that went offline less than OFFLINE_GRACE ago (no notice yet)
     leaving: Mutex<HashSet<String>>,
-    /// Sessions being started by `claudechat start`: dir -> (name, question on screen or "", link)
+    /// Sessions being started by `remoteagent start`: dir -> (name, question on screen or "", link)
     launches: Mutex<HashMap<String, (String, String, mpsc::UnboundedSender<Msg>)>>,
     stt: Stt,
     hub: crate::hub::Hub,
@@ -129,7 +129,7 @@ fn alive(pid: u32) -> bool {
 fn tray_alive() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-    let name: Vec<u16> = "Local\\claudechat-tray\0".encode_utf16().collect();
+    let name: Vec<u16> = "Local\\remoteagent-tray\0".encode_utf16().collect();
     unsafe {
         let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
         if h.is_null() {
@@ -218,7 +218,7 @@ impl State {
     }
 
     /// Every open Claude Code session except the hub: the ones linked to the phone, plus the ones
-    /// Claude Code lists in ~/.claude/sessions (also started without claudechat). The pid comes
+    /// Claude Code lists in ~/.claude/sessions (also started without remoteagent). The pid comes
     /// from the shim, or from that list by folder (sessions linked by older shims have none).
     async fn all_sessions(&self) -> Vec<Open> {
         let disk = claude_sessions();
@@ -300,7 +300,7 @@ async fn save_attachment(state: &State, dir: PathBuf, file: Option<&Attachment>)
 }
 
 /// A voice message: transcribed on this PC, the text goes to Claude instead of the file. The
-/// audio waits AUDIO_KEEP in ~/.claudechat/audio (Claude copies it out if the owner asks to keep
+/// audio waits AUDIO_KEEP in ~/.remoteagent/audio (Claude copies it out if the owner asks to keep
 /// it), then it is deleted. Returns the content to deliver.
 async fn voice(state: &State, file: Option<&Attachment>, meta: &mut Map<String, Value>) -> Option<String> {
     let path = save_attachment(state, paths::home().join("audio"), file).await?;
@@ -336,7 +336,7 @@ fn clean_audio() {
     }
 }
 
-/// One shim, `claudechat start`, hook or control client connected over the pipe.
+/// One shim, `remoteagent start`, hook or control client connected over the pipe.
 async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::NamedPipeServer, quit: mpsc::UnboundedSender<()>) {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
@@ -369,7 +369,7 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                     n
                 };
                 // Connected: the startup questions are over (maybe answered at the PC). Tell
-                // `claudechat start` to stop watching the screen.
+                // `remoteagent start` to stop watching the screen.
                 if let Some((_, _, l)) = state.launches.lock().await.remove(&dir.to_lowercase()) {
                     let _ = l.send(Msg::Info { text: "connected".into() });
                 }
@@ -384,7 +384,7 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
                     });
                 }
             }
-            // `claudechat start` answers the startup questions itself; it waits here for the Hello.
+            // `remoteagent start` answers the startup questions itself; it waits here for the Hello.
             Msg::Launch { name, dir, prompt } => {
                 // Keyed by folder, any case. A second start in the same folder takes the slot;
                 // the first stops waiting (shortcut: it then reports nothing if it never links).
@@ -479,7 +479,7 @@ async fn serve_conn(state: Arc<State>, pipe: tokio::net::windows::named_pipe::Na
 pub async fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(paths::home())?;
     // first_pipe_instance makes a second daemon fail here instead of running twice.
-    let mut server = ServerOptions::new().first_pipe_instance(true).create(ipc::pipe_name()).context("claudechat daemon already running")?;
+    let mut server = ServerOptions::new().first_pipe_instance(true).create(ipc::pipe_name()).context("remoteagent daemon already running")?;
 
     let transport = crate::chat::transport();
     let mut rooms = load_rooms(&transport);
@@ -579,7 +579,7 @@ pub async fn run() -> anyhow::Result<()> {
             _ = quit_rx.recv() => {
                 log("quit requested");
                 state.hub.stop().await;
-                state.hub_notice("claudechat apagado.").await;
+                state.hub_notice("remoteagent apagado.").await;
                 return Ok(());
             }
         }
@@ -589,7 +589,7 @@ pub async fn run() -> anyhow::Result<()> {
 pub fn check_env() -> anyhow::Result<()> {
     for k in crate::chat::required_settings(&crate::chat::transport()) {
         if paths::setting(k).is_none() {
-            bail!("{k} is not set: run `claudechat setup` (or set it in wallenv)");
+            bail!("{k} is not set: run `remoteagent setup` (or set it in wallenv)");
         }
     }
     Ok(())
@@ -873,5 +873,5 @@ async fn to_hub(state: &State, room_id: &str, body: String, ev: &Inbound, mut me
         // Not running yet (or it died): the tick restarts it within seconds.
         tokio::time::sleep(Duration::from_secs(6)).await;
     }
-    state.post(room_id, "Claude Chat no responde. Escribe deactivate y luego activate para reiniciarlo; si sigue igual, revisa el ícono de claudechat en el PC.", true).await;
+    state.post(room_id, "Claude Chat no responde. Escribe deactivate y luego activate para reiniciarlo; si sigue igual, revisa el ícono de remoteagent en el PC.", true).await;
 }

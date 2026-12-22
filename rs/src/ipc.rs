@@ -25,7 +25,7 @@ pub enum Msg {
     Perm { id: String, tool: String, desc: String, preview: String },
     /// The session typed a command into its own terminal: send its menu to the phone if one opens.
     WatchMenu,
-    // `claudechat start` -> daemon: a starting session shows a question ("trust" or "channels").
+    // `remoteagent start` -> daemon: a starting session shows a question ("trust" or "channels").
     Launch {
         name: String,
         dir: String,
@@ -53,11 +53,11 @@ pub enum Msg {
 }
 
 pub fn pipe_name() -> String {
-    if let Ok(p) = std::env::var("CLAUDECHAT_PIPE") {
+    if let Ok(p) = std::env::var("REMOTEAGENT_PIPE") {
         return p; // tests
     }
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    format!(r"\\.\pipe\claudechat-{user}")
+    format!(r"\\.\pipe\remoteagent-{user}")
 }
 
 pub fn encode(m: &Msg) -> String {

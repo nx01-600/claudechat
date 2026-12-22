@@ -1,5 +1,5 @@
 //! End-to-end check of the Telegram transport: the real daemon and a real session shim against a
-//! fake Bot API on localhost, with a private home folder and pipe (the installed claudechat is
+//! fake Bot API on localhost, with a private home folder and pipe (the installed remoteagent is
 //! never touched).
 
 use std::collections::VecDeque;
@@ -140,7 +140,7 @@ fn rand_id() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as i64
 }
 
-/// `claudechat setup` finds the owner from their first message; answering "n" to "Is that
+/// `remoteagent setup` finds the owner from their first message; answering "n" to "Is that
 /// you?" stops before anything is written or installed.
 #[tokio::test]
 async fn setup_finds_the_owner() {
@@ -157,11 +157,11 @@ async fn setup_finds_the_owner() {
     first["from"]["first_name"] = json!("Ana");
     push(&shared, first).await;
 
-    let home = std::env::temp_dir().join(format!("claudechat-setup-{}", std::process::id()));
-    let mut setup = Command::new(env!("CARGO_BIN_EXE_claudechat"));
+    let home = std::env::temp_dir().join(format!("remoteagent-setup-{}", std::process::id()));
+    let mut setup = Command::new(env!("CARGO_BIN_EXE_remoteagent"));
     setup
         .arg("setup")
-        .env("CLAUDECHAT_HOME", &home)
+        .env("REMOTEAGENT_HOME", &home)
         .env("TELEGRAM_API_URL", format!("http://127.0.0.1:{port}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -189,21 +189,21 @@ async fn telegram_daemon_and_session() {
         }
     });
 
-    let home = std::env::temp_dir().join(format!("claudechat-e2e-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("remoteagent-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("hub-off"), "").unwrap(); // no headless Claude in a test
-    let pipe = format!(r"\\.\pipe\claudechat-e2e-{}", std::process::id());
+    let pipe = format!(r"\\.\pipe\remoteagent-e2e-{}", std::process::id());
     let env = |c: &mut Command| {
-        c.env("CLAUDECHAT_HOME", &home)
-            .env("CLAUDECHAT_PIPE", &pipe)
-            .env("CLAUDECHAT_TRANSPORT", "telegram")
+        c.env("REMOTEAGENT_HOME", &home)
+            .env("REMOTEAGENT_PIPE", &pipe)
+            .env("REMOTEAGENT_TRANSPORT", "telegram")
             .env("TELEGRAM_BOT_TOKEN", "TEST")
             .env("TELEGRAM_OWNER_ID", OWNER.to_string())
             .env("TELEGRAM_API_URL", format!("http://127.0.0.1:{port}"))
             .env_remove("TELEGRAM_CHAT_ID");
     };
 
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_claudechat"));
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_remoteagent"));
     daemon.arg("daemon").stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
     env(&mut daemon);
     let mut daemon = daemon.spawn().unwrap();
@@ -211,7 +211,7 @@ async fn telegram_daemon_and_session() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // A session links up: it gets a topic and a silent "connected" notice there.
-    let mut shim = Command::new(env!("CARGO_BIN_EXE_claudechat"));
+    let mut shim = Command::new(env!("CARGO_BIN_EXE_remoteagent"));
     shim.arg("mcp").env("CLAUDE_PROJECT_DIR", r"C:\x\Okun Web").stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
     env(&mut shim);
     let mut shim = shim.spawn().unwrap();

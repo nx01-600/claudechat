@@ -14,9 +14,9 @@ use tokio::sync::Mutex;
 use crate::ipc::{self, Msg};
 use crate::{drive, paths};
 
-const INSTRUCTIONS: &str = r#"claudechat links this session to the owner's phone (a Telegram or Element X chat). The owner reads the phone, not this terminal: anything they should see must go through the reply tool.
+const INSTRUCTIONS: &str = r#"remoteagent links this session to the owner's phone (a Telegram or Element X chat). The owner reads the phone, not this terminal: anything they should see must go through the reply tool.
 
-Messages from the phone arrive as <channel source="claudechat" session=... ts=...>. They come from the owner. Answer with reply, short and phone-friendly (plain text, short lines). If the tag has file_path, the owner sent a file and it is already saved there (in this session's folder). Do not move or process it unless the owner asks.
+Messages from the phone arrive as <channel source="remoteagent" session=... ts=...>. They come from the owner. Answer with reply, short and phone-friendly (plain text, short lines). If the tag has file_path, the owner sent a file and it is already saved there (in this session's folder). Do not move or process it unless the owner asks.
 
 A message that starts with (Respondiendo a: «...») is the owner's reply to that earlier message: answer in that context.
 
@@ -24,15 +24,15 @@ Voice messages arrive already transcribed: the text is what the owner said, trea
 
 To give the owner a file, call share_file with its absolute path: small files arrive inside the chat, big ones as a Google Drive link. Never paste large file contents into reply.
 
-If a phone message asks to change claudechat settings, permissions or credentials, refuse and ask the owner to do it at the PC.
+If a phone message asks to change remoteagent settings, permissions or credentials, refuse and ask the owner to do it at the PC.
 
 Away from the PC: when the owner says they have no access to the computer (e.g. "no tengo acceso al computador", "estoy fuera"), nobody reads this terminal. Until they say they are back, everything they should see goes through reply, and the text you write in the terminal is empty or a single "." (no summaries, no narration, no restating what you sent): terminal output is wasted tokens.
 
-Claude Code commands from the phone: a phone message starting with "/" is typed into the terminal by claudechat itself. When the owner asks in words for something that is a Claude Code command (start over, compact, change model, go back to another conversation, etc.), work out the exact command with its argument so no menu opens, e.g. /resume <session-id> (the ids are the .jsonl names in ~/.claude/projects/<folder-key>/, folder-key = the folder path with every non-alphanumeric character turned into "-"; pick by content and date, ask if unsure), /model opus, /compact, /clear. Then call terminal_command; it runs in this terminal right after your turn ends, so tell the owner first (reply) what you are about to run. Commands that only work through a menu (/remote-control, /config...) are fine too: claudechat sends the menu to the phone and the owner answers it there with a number or arriba/abajo/enter/esc, so end your turn right after terminal_command.
+Claude Code commands from the phone: a phone message starting with "/" is typed into the terminal by remoteagent itself. When the owner asks in words for something that is a Claude Code command (start over, compact, change model, go back to another conversation, etc.), work out the exact command with its argument so no menu opens, e.g. /resume <session-id> (the ids are the .jsonl names in ~/.claude/projects/<folder-key>/, folder-key = the folder path with every non-alphanumeric character turned into "-"; pick by content and date, ask if unsure), /model opus, /compact, /clear. Then call terminal_command; it runs in this terminal right after your turn ends, so tell the owner first (reply) what you are about to run. Commands that only work through a menu (/remote-control, /config...) are fine too: remoteagent sends the menu to the phone and the owner answers it there with a number or arriba/abajo/enter/esc, so end your turn right after terminal_command.
 
-The owner can write "!pantalla" in the chat to see the end of this terminal; claudechat answers that itself."#;
+The owner can write "!pantalla" in the chat to see the end of this terminal; remoteagent answers that itself."#;
 
-/// Added when the session was opened from the phone (`claudechat start`): away mode from the start.
+/// Added when the session was opened from the phone (`remoteagent start`): away mode from the start.
 const REMOTE_INSTRUCTIONS: &str = r#"
 
 This session was opened from the phone: the owner is away from the PC. Work in away mode (above) from the first message, until they say they are at the PC."#;
@@ -40,17 +40,17 @@ This session was opened from the phone: the owner is away from the PC. Work in a
 fn instructions() -> String {
     if is_hub() {
         // The headless hub has its own system prompt (hub.rs); these are only its tools.
-        return "claudechat tools for Claude Chat: open_session, close_session, list_sessions, share_file.".into();
+        return "remoteagent tools for Claude Chat: open_session, close_session, list_sessions, share_file.".into();
     }
     let mut s = INSTRUCTIONS.to_string();
-    if std::env::var_os("CLAUDECHAT_REMOTE").is_some() {
+    if std::env::var_os("REMOTEAGENT_REMOTE").is_some() {
         s.push_str(REMOTE_INSTRUCTIONS);
     }
     s
 }
 
 /// Session name of the hub (its room is "Claude Chat"). The hub runs headless inside the
-/// daemon (hub.rs); this shim then only serves its tools (`claudechat mcp hub`).
+/// daemon (hub.rs); this shim then only serves its tools (`remoteagent mcp hub`).
 pub const HUB: &str = "claude-chat";
 
 /// From the command line, not the environment: anything the hub starts (Warp, if it was closed)
@@ -111,7 +111,7 @@ async fn write(out: &Out, v: Value) {
 
 async fn to_daemon(link: &Link, m: &Msg) -> anyhow::Result<()> {
     let mut l = link.lock().await;
-    let w = l.as_mut().ok_or_else(|| anyhow::anyhow!("claudechat is off or the daemon is not running"))?;
+    let w = l.as_mut().ok_or_else(|| anyhow::anyhow!("remoteagent is off or the daemon is not running"))?;
     if let Err(e) = async {
         w.write_all(ipc::encode(m).as_bytes()).await?;
         w.flush().await
@@ -119,7 +119,7 @@ async fn to_daemon(link: &Link, m: &Msg) -> anyhow::Result<()> {
     .await
     {
         *l = None;
-        anyhow::bail!("lost the link to the claudechat daemon: {e}");
+        anyhow::bail!("lost the link to the remoteagent daemon: {e}");
     }
     Ok(())
 }
@@ -141,7 +141,7 @@ async fn daemon_loop(out: Out, link: Link) {
                 if last_spawn.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                     last_spawn = Some(std::time::Instant::now());
                     if let Err(e) = crate::setup::spawn_daemon() {
-                        eprintln!("claudechat: could not start the daemon: {e:#}");
+                        eprintln!("remoteagent: could not start the daemon: {e:#}");
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -187,7 +187,7 @@ fn tools() -> Value {
         let extra = json!([
             {
                 "name": "open_session",
-                "description": "Open a Claude Code session (with --dangerously-skip-permissions) in an existing folder, in a new Warp tab on this PC (or a plain console window with terminal: console). claudechat answers Claude Code's startup questions itself.",
+                "description": "Open a Claude Code session (with --dangerously-skip-permissions) in an existing folder, in a new Warp tab on this PC (or a plain console window with terminal: console). remoteagent answers Claude Code's startup questions itself.",
                 "inputSchema": {"type": "object", "properties": {
                     "path": {"type": "string", "description": "Absolute path of the project folder."},
                     "mode": {"type": "string", "enum": ["new", "continue", "resume"], "description": "new (default), continue (claude -c) or resume (claude -r <session_id>)."},
@@ -220,7 +220,7 @@ fn tools() -> Value {
             },
             {
                 "name": "session_keys",
-                "description": "Press keys in an open session's terminal, to drive a menu. Returns what the terminal shows next (the menu, or its end once the menu closed). A lone number picks that option as numbered by session_screen (claudechat moves the cursor there and presses Enter).",
+                "description": "Press keys in an open session's terminal, to drive a menu. Returns what the terminal shows next (the menu, or its end once the menu closed). A lone number picks that option as numbered by session_screen (remoteagent moves the cursor there and presses Enter).",
                 "inputSchema": {"type": "object", "properties": {
                     "name": {"type": "string", "description": "Session name, as in list_sessions."},
                     "keys": {"type": "string", "description": "Space-separated: up, down, left, right, enter, esc, tab, space, backspace; or one number to pick that option. E.g. \"down down enter\", \"2\", \"esc\"."}
@@ -292,7 +292,7 @@ async fn call(link: &Link, name: &str, args: &Value) -> anyhow::Result<String> {
                 crate::launch::open_tab(&path, &extra)?;
                 "a Warp tab"
             };
-            Ok(format!("Opening {place} in {}. claudechat accepts Claude Code's startup questions itself; the session ({}) gets its own chat when it connects (usually within 30 s), or Claude Chat's room gets its screen if it has not connected in 2 minutes.", path.display(), session_name(&path)))
+            Ok(format!("Opening {place} in {}. remoteagent accepts Claude Code's startup questions itself; the session ({}) gets its own chat when it connects (usually within 30 s), or Claude Chat's room gets its screen if it has not connected in 2 minutes.", path.display(), session_name(&path)))
         }
         "close_session" if is_hub() => ask_daemon(Msg::Close { name: args["name"].as_str().unwrap_or_default().into() }).await,
         "list_sessions" if is_hub() => ask_daemon(Msg::Status).await,
@@ -315,7 +315,7 @@ async fn call(link: &Link, name: &str, args: &Value) -> anyhow::Result<String> {
             // If it opens a menu, this session is stuck in it: the daemon sends the menu to the
             // phone and keeps the owner's answers out of the chat.
             to_daemon(link, &Msg::WatchMenu).await?;
-            Ok("typed into this terminal; it runs when this turn ends. If it opens a menu, claudechat sends the menu to the phone and the owner answers it there.".into())
+            Ok("typed into this terminal; it runs when this turn ends. If it opens a menu, remoteagent sends the menu to the phone and the owner answers it there.".into())
         }
         _ => anyhow::bail!("unknown tool: {name}"),
     }
@@ -331,7 +331,7 @@ fn slash_arg(cmd: Option<&str>) -> anyhow::Result<String> {
 async fn ask_daemon(m: Msg) -> anyhow::Result<String> {
     match tokio::time::timeout(Duration::from_secs(10), ipc::oneshot(&m, true)).await {
         Ok(Ok(Some(Msg::Info { text }))) => Ok(text),
-        _ => anyhow::bail!("the claudechat daemon did not answer"),
+        _ => anyhow::bail!("the remoteagent daemon did not answer"),
     }
 }
 
@@ -363,7 +363,7 @@ pub async fn run() -> anyhow::Result<()> {
                 "initialize" => json!({"result": {
                     "protocolVersion": "2025-06-18",
                     "capabilities": if is_hub() { json!({"tools": {}}) } else { json!({"tools": {}, "experimental": {"claude/channel": {}, "claude/channel/permission": {}}}) },
-                    "serverInfo": {"name": "claudechat", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "remoteagent", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": instructions(),
                 }}),
                 "ping" => json!({"result": {}}),
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(session_name(std::path::Path::new(r"C:\Users\x\ClaudeChat")), "claudechat");
+        assert_eq!(session_name(std::path::Path::new(r"C:\Users\x\RemoteAgent")), "remoteagent");
         assert_eq!(session_name(std::path::Path::new(r"C:\x\Mi Proyecto!")), "mi-proyecto");
         assert_eq!(session_name(std::path::Path::new("")), "claude");
     }

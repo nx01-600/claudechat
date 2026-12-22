@@ -73,7 +73,7 @@ pub fn hub_switch_typo(w: &str) -> Option<&'static str> {
     suggest(w, &["activate", "deactivate", "activar", "desactivar"])
 }
 
-/// Phone commands that start with "!", answered by claudechat itself.
+/// Phone commands that start with "!", answered by remoteagent itself.
 #[derive(Debug, PartialEq)]
 pub enum Bang {
     Screen,
@@ -104,7 +104,7 @@ pub fn is_help(text: &str) -> bool {
 }
 
 /// What "!ayuda" answers.
-pub const PHONE_HELP: &str = "Comandos de claudechat:
+pub const PHONE_HELP: &str = "Comandos de remoteagent:
 - Escribe normal (o manda un audio) y le llega a Claude.
 - /comando (ej. /model, /compact, /clear): se escribe en la terminal de la sesión. Si abre un menú, responde con el número o con ar/ab/enter/esc.
 - !pantalla: el final de la terminal de la sesión.

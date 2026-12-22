@@ -1,10 +1,10 @@
 [package]
-name = "claudechat"
-version = "0.2.1"
+name = "remoteagent"
+version = "0.3.0"
 edition = "2024"
 
 [[bin]]
-name = "claudechat-tray"
+name = "remoteagent-tray"
 path = "src/bin/tray.rs"
 
 [dependencies]

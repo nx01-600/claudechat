@@ -8,7 +8,7 @@ Telegram bot chats are not end-to-end encrypted. If that matters, use [Matrix / 
 2. Open a chat with `@BotFather` (the official bot with a blue check).
 3. Send `/newbot`. Choose a display name, then a username ending in `bot`.
 4. BotFather replies with a token such as `123456:ABC...`. Treat it like a password.
-5. On the PC, in PowerShell, run `.\claudechat.exe setup` and choose `1` (Telegram).
+5. On the PC, in PowerShell, run `.\remoteagent.exe setup` and choose `1` (Telegram).
 6. Paste the token when asked.
 7. Open your new bot in Telegram and send `/start` (or any message). Setup detects it and shows the name and numeric id of the sender.
 8. Answer `y` if that is you. Only that id is obeyed; everyone else is ignored.
@@ -16,7 +16,7 @@ Telegram bot chats are not end-to-end encrypted. If that matters, use [Matrix / 
 
 ## Topics
 
-Each session appears as its own topic and Claude Chat stays in the main chat. claudechat turns topics on for your private chat with the bot by itself when it starts; you do not need to change anything in BotFather.
+Each session appears as its own topic and Claude Chat stays in the main chat. remoteagent turns topics on for your private chat with the bot by itself when it starts; you do not need to change anything in BotFather.
 
 If topics are unavailable, all sessions share the main chat. Each session message starts with `[name]`. Reply to one of its messages to answer that session.
 
@@ -26,7 +26,7 @@ To use a forum group instead of the private chat:
 
 1. Create a group, enable Topics in its settings (it becomes a forum supergroup).
 2. Add the bot and make it admin with the Manage Topics right.
-3. Put the group id in `TELEGRAM_CHAT_ID` in `~/.claudechat/config.env` (supergroup ids look like `-100...`), then run `claudechat restart`.
+3. Put the group id in `TELEGRAM_CHAT_ID` in `~/.remoteagent/config.env` (supergroup ids look like `-100...`), then run `remoteagent restart`.
 
 Only messages from `TELEGRAM_OWNER_ID` in that chat are read.
 
@@ -40,4 +40,4 @@ Only messages from `TELEGRAM_OWNER_ID` in that chat are read.
 
 ## Problems
 
-Run `claudechat doctor`, and read `~/.claudechat/daemon.log`.
+Run `remoteagent doctor`, and read `~/.remoteagent/daemon.log`.

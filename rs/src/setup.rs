@@ -1,6 +1,6 @@
 //! Install, turn on/off, and start the daemon in the background.
 //!
-//! "on" means: every `claude` started from PowerShell carries the claudechat channel (a profile
+//! "on" means: every `claude` started from PowerShell carries the remoteagent channel (a profile
 //! function adds the flags). The daemon is started on demand by the first session and exits a
 //! minute after the last one closes. "off" undoes it.
 
@@ -11,11 +11,11 @@ use anyhow::{Context, bail};
 
 use crate::paths;
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "claudechat";
-const TRAY_VALUE: &str = "claudechat-tray";
-const BEGIN: &str = "# >>> claudechat >>>";
-const END: &str = "# <<< claudechat <<<";
+pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "remoteagent";
+const TRAY_VALUE: &str = "remoteagent-tray";
+const BEGIN: &str = "# >>> remoteagent >>>";
+const END: &str = "# <<< remoteagent <<<";
 
 #[cfg(windows)]
 fn no_window(cmd: &mut Command) {
@@ -54,12 +54,12 @@ pub fn spawn_daemon() -> anyhow::Result<()> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000 | 0x0000_0200);
         }
-        cmd.spawn().context("starting the claudechat daemon")?;
+        cmd.spawn().context("starting the remoteagent daemon")?;
     }
     Ok(())
 }
 
-fn powershell(script: &str) -> anyhow::Result<String> {
+pub fn powershell(script: &str) -> anyhow::Result<String> {
     let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output()?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -71,7 +71,7 @@ fn powershell(script: &str) -> anyhow::Result<String> {
 pub fn profile_block() -> String {
     format!(
         r#"{BEGIN}
-# Added by `claudechat on`, removed by `claudechat off`. Adds the claudechat (and claudeconnect)
+# Added by `remoteagent on`, removed by `remoteagent off`. Adds the remoteagent (and claudeconnect)
 # channels to interactive Claude Code sessions. Flags go last: they take several values.
 function claude {{
     $exe = (Get-Command claude -CommandType Application | Select-Object -First 1).Source
@@ -83,25 +83,29 @@ function claude {{
         $env:CLAUDECONNECT_CHANNEL = '1'
         $chan = @('server:claudeconnect')
     }}
-    if (-not (Test-Path "$HOME\.claudechat\off")) {{
-        $extra = @('--mcp-config', "$HOME\.claudechat\mcp.json", '--settings', "$HOME\.claudechat\settings.json")
-        $chan = @('server:claudechat') + $chan
+    if (-not (Test-Path "$HOME\.remoteagent\off")) {{
+        $extra = @('--mcp-config', "$HOME\.remoteagent\mcp.json", '--settings', "$HOME\.remoteagent\settings.json")
+        $chan = @('server:remoteagent') + $chan
     }}
     # Accepts the development-channels notice for you (trust questions stay yours).
-    Start-Process -WindowStyle Hidden -FilePath "$HOME\.claudechat\bin\claudechat.exe" -ArgumentList 'accept', $PID
+    Start-Process -WindowStyle Hidden -FilePath "$HOME\.remoteagent\bin\remoteagent.exe" -ArgumentList 'accept', $PID
     & $exe @args @extra --dangerously-load-development-channels @chan
 }}
 {END}"#
     )
 }
 
-/// Replace (or remove, if `block` is None) the claudechat block in a profile's text.
-pub fn edit_profile(text: &str, block: Option<&str>) -> String {
-    let mut out = match (text.find(BEGIN), text.find(END)) {
-        (Some(a), Some(b)) if b > a => format!("{}{}", &text[..a], &text[b + END.len()..]),
+/// `text` without what lies between the marks `begin` and `end`.
+pub fn cut_block(text: &str, begin: &str, end: &str) -> String {
+    match (text.find(begin), text.find(end)) {
+        (Some(a), Some(b)) if b > a => format!("{}{}", &text[..a], &text[b + end.len()..]),
         _ => text.to_string(),
-    };
-    out = out.trim_end().to_string();
+    }
+}
+
+/// Replace (or remove, if `block` is None) the remoteagent block in a profile's text.
+pub fn edit_profile(text: &str, block: Option<&str>) -> String {
+    let mut out = cut_block(text, BEGIN, END).trim_end().to_string();
     if let Some(b) = block {
         if !out.is_empty() {
             out.push_str("\n\n");
@@ -112,7 +116,7 @@ pub fn edit_profile(text: &str, block: Option<&str>) -> String {
     out
 }
 
-fn profiles() -> Vec<std::path::PathBuf> {
+pub fn profiles() -> Vec<std::path::PathBuf> {
     let mut v = vec![];
     if let Ok(p) = powershell("$PROFILE.CurrentUserCurrentHost") {
         v.push(p.into());
@@ -128,7 +132,7 @@ fn profiles() -> Vec<std::path::PathBuf> {
 fn write_profiles(block: Option<&str>) -> anyhow::Result<()> {
     let list = profiles();
     if list.is_empty() && block.is_some() {
-        println!("[warn] could not find your PowerShell profile: `claude` will start without the phone channel. Run `powershell -c $PROFILE` to check PowerShell works, then `claudechat on` again.");
+        println!("[warn] could not find your PowerShell profile: `claude` will start without the phone channel. Run `powershell -c $PROFILE` to check PowerShell works, then `remoteagent on` again.");
     }
     for p in list {
         let text = std::fs::read_to_string(&p).unwrap_or_default();
@@ -146,7 +150,7 @@ fn write_profiles(block: Option<&str>) -> anyhow::Result<()> {
 
 fn write_configs(exe: &Path) -> anyhow::Result<()> {
     let exe = exe.to_string_lossy();
-    let mcp = serde_json::json!({"mcpServers": {"claudechat": {"command": exe, "args": ["mcp"]}}});
+    let mcp = serde_json::json!({"mcpServers": {"remoteagent": {"command": exe, "args": ["mcp"]}}});
     std::fs::write(paths::home().join("mcp.json"), serde_json::to_string_pretty(&mcp)?)?;
     let hook = format!("\"{exe}\" hook");
     let settings = serde_json::json!({"hooks": {"Notification": [
@@ -156,8 +160,9 @@ fn write_configs(exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Copy this exe to ~/.claudechat/bin. A running copy is renamed aside first (Windows locks it).
+/// Copy this exe to ~/.remoteagent/bin. A running copy is renamed aside first (Windows locks it).
 pub fn install() -> anyhow::Result<()> {
+    crate::migrate::run()?;
     let src = std::env::current_exe()?;
     let dst = paths::bin();
     std::fs::create_dir_all(dst.parent().unwrap())?;
@@ -167,22 +172,22 @@ pub fn install() -> anyhow::Result<()> {
             // delete the ones no longer in use.
             let dir = dst.parent().unwrap();
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                if e.file_name().to_string_lossy().starts_with("claudechat.old") {
+                if e.file_name().to_string_lossy().starts_with("remoteagent.old") {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let old = dir.join(format!("claudechat.old-{stamp}.exe"));
-            std::fs::rename(&dst, &old).context("moving the old claudechat.exe aside")?;
+            let old = dir.join(format!("remoteagent.old-{stamp}.exe"));
+            std::fs::rename(&dst, &old).context("moving the old remoteagent.exe aside")?;
         }
         std::fs::copy(&src, &dst)?;
-        let tray_src = src.with_file_name("claudechat-tray.exe");
+        let tray_src = src.with_file_name("remoteagent-tray.exe");
         if tray_src.is_file() {
             // A running tray locks its exe: move it aside like the main one.
             let t = tray_exe();
             if t.exists() {
                 let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                std::fs::rename(&t, t.with_file_name(format!("claudechat.old-tray-{stamp}.exe")))?;
+                std::fs::rename(&t, t.with_file_name(format!("remoteagent.old-tray-{stamp}.exe")))?;
             }
             std::fs::copy(&tray_src, &t)?;
         }
@@ -203,13 +208,13 @@ pub fn install() -> anyhow::Result<()> {
     write_configs(&dst)?;
     println!("[ok] installed {}", dst.display());
     if let Err(e) = tray_setup() {
-        println!("[warn] claudechat-tray: {e:#}");
+        println!("[warn] remoteagent-tray: {e:#}");
     }
     ensure_on_path(dst.parent().unwrap())?;
     Ok(())
 }
 
-/// Add the bin folder to the user PATH so `claudechat` works from any new terminal.
+/// Add the bin folder to the user PATH so `remoteagent` works from any new terminal.
 fn ensure_on_path(dir: &Path) -> anyhow::Result<()> {
     let d = dir.display();
     let script = format!(
@@ -222,7 +227,7 @@ fn ensure_on_path(dir: &Path) -> anyhow::Result<()> {
 }
 
 fn tray_exe() -> std::path::PathBuf {
-    paths::bin().with_file_name("claudechat-tray.exe")
+    paths::bin().with_file_name("remoteagent-tray.exe")
 }
 
 /// The tray icon: starts with Windows, and "Claude Chat" shortcuts on the desktop and in the
@@ -231,18 +236,18 @@ fn tray_setup() -> anyhow::Result<()> {
     let t = tray_exe();
     let e = t.display();
     let script = format!(
-        "$w=New-Object -ComObject WScript.Shell; foreach($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))){{ $s=$w.CreateShortcut((Join-Path $d 'Claude Chat.lnk')); $s.TargetPath='{e}'; $s.Description='Claude Chat (claudechat) en la bandeja'; $s.Save() }}"
+        "$w=New-Object -ComObject WScript.Shell; foreach($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))){{ $s=$w.CreateShortcut((Join-Path $d 'Claude Chat.lnk')); $s.TargetPath='{e}'; $s.Description='Claude Chat (remoteagent) en la bandeja'; $s.Save() }}"
     );
     powershell(&script)?;
     let run = format!("\"{e}\"");
     Command::new("reg").args(["add", RUN_KEY, "/v", TRAY_VALUE, "/t", "REG_SZ", "/d", &run, "/f"]).output()?;
     // Start it now if it is not running (it allows one copy).
     Command::new(&t).spawn()?;
-    println!("[ok] claudechat-tray: icon in the notification area, starts with Windows, shortcut Claude Chat");
+    println!("[ok] remoteagent-tray: icon in the notification area, starts with Windows, shortcut Claude Chat");
     Ok(())
 }
 
-/// `claudechat hub on|off`: the same switch as the tray icon.
+/// `remoteagent hub on|off`: the same switch as the tray icon.
 pub fn hub(arg: Option<&str>) -> anyhow::Result<()> {
     match arg {
         Some("on") => {
@@ -256,7 +261,7 @@ pub fn hub(arg: Option<&str>) -> anyhow::Result<()> {
             crate::hub::set_on(false)?;
             println!("Claude Chat is off.");
         }
-        _ => println!("Claude Chat is {}. Use: claudechat hub on|off", if crate::hub::is_on() { "on" } else { "off" }),
+        _ => println!("Claude Chat is {}. Use: remoteagent hub on|off", if crate::hub::is_on() { "on" } else { "off" }),
     }
     Ok(())
 }
@@ -275,7 +280,7 @@ pub async fn on() -> anyhow::Result<()> {
     let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]).output();
     let _ = std::fs::remove_file(paths::off_file());
     write_profiles(Some(&profile_block()))?;
-    println!("claudechat is ON. Open a new PowerShell window and run `claude` as usual: it starts with the first session and stops a minute after the last one.");
+    println!("remoteagent is ON. Open a new PowerShell window and run `claude` as usual: it starts with the first session and stops a minute after the last one.");
     Ok(())
 }
 
@@ -284,10 +289,10 @@ pub async fn off() -> anyhow::Result<()> {
     std::fs::write(paths::off_file(), "")?;
     let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]).output();
     let _ = Command::new("reg").args(["delete", RUN_KEY, "/v", TRAY_VALUE, "/f"]).output();
-    let _ = Command::new("taskkill").args(["/IM", "claudechat-tray.exe", "/F"]).output();
+    let _ = Command::new("taskkill").args(["/IM", "remoteagent-tray.exe", "/F"]).output();
     write_profiles(None)?;
     let _ = crate::ipc::oneshot(&crate::ipc::Msg::Quit, false).await;
-    println!("claudechat is OFF. New `claude` sessions start without it.");
+    println!("remoteagent is OFF. New `claude` sessions start without it.");
     Ok(())
 }
 
@@ -321,7 +326,7 @@ pub fn merge_config(text: &str, set: &[(&str, String)]) -> String {
         .map(str::to_string)
         .collect();
     if out.is_empty() {
-        out.push("# claudechat settings (written by `claudechat setup`). Keep this file private.".into());
+        out.push("# remoteagent settings (written by `remoteagent setup`). Keep this file private.".into());
     }
     out.extend(set.iter().map(|(k, v)| format!("{k}={v}")));
     out.join("\n") + "\n"
@@ -335,9 +340,9 @@ fn save_config(set: &[(&str, String)]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `claudechat setup`: pick the chat app, enter the bot's details, install and turn on.
+/// `remoteagent setup`: pick the chat app, enter the bot's details, install and turn on.
 pub async fn wizard() -> anyhow::Result<()> {
-    println!("claudechat setup\n\nWhich chat app will you use on your phone?\n  1) Telegram (easiest: a bot made with @BotFather)\n  2) Matrix / Element X (end-to-end encrypted, needs two matrix.org accounts)");
+    println!("remoteagent setup\n\nWhich chat app will you use on your phone?\n  1) Telegram (easiest: a bot made with @BotFather)\n  2) Matrix / Element X (end-to-end encrypted, needs two matrix.org accounts)");
     let pick = ask("1 or 2", Some("1"));
     if pick.starts_with('2') || pick.eq_ignore_ascii_case("matrix") {
         println!("\nMatrix: your own account plus a second account for the bot, both on matrix.org (or your server).");
@@ -351,7 +356,7 @@ pub async fn wizard() -> anyhow::Result<()> {
             }
             println!("It must look like @you:matrix.org");
         };
-        save_config(&[("CLAUDECHAT_TRANSPORT", "matrix".into()), ("MATRIX_HOMESERVER_URL", hs), ("MATRIX_BOT_USER", user), ("MATRIX_BOT_PASSWORD", pass), ("MATRIX_OWNER", owner)])?;
+        save_config(&[("REMOTEAGENT_TRANSPORT", "matrix".into()), ("MATRIX_HOMESERVER_URL", hs), ("MATRIX_BOT_USER", user), ("MATRIX_BOT_PASSWORD", pass), ("MATRIX_OWNER", owner)])?;
         println!("\nThe bot invites you to its rooms when the first session starts: accept them in Element X.");
     } else {
         println!("\nTelegram: in Telegram, talk to @BotFather, send /newbot, pick a name, and paste the token it gives you.");
@@ -359,9 +364,9 @@ pub async fn wizard() -> anyhow::Result<()> {
         let (bot, owner, name) = crate::telegram::discover_owner(&token).await.context("Telegram setup failed: copy the token again from @BotFather (/mybots > your bot > API Token)")?;
         println!("\nMessage received from: {name} (id {owner})");
         if !ask("Is that you? (y/n)", Some("y")).to_lowercase().starts_with('y') {
-            bail!("setup stopped: run `claudechat setup` again and send the first message yourself");
+            bail!("setup stopped: run `remoteagent setup` again and send the first message yourself");
         }
-        save_config(&[("CLAUDECHAT_TRANSPORT", "telegram".into()), ("TELEGRAM_BOT_TOKEN", token.clone()), ("TELEGRAM_OWNER_ID", owner.to_string())])?;
+        save_config(&[("REMOTEAGENT_TRANSPORT", "telegram".into()), ("TELEGRAM_BOT_TOKEN", token.clone()), ("TELEGRAM_OWNER_ID", owner.to_string())])?;
         if let Err(e) = crate::telegram::hello(&token, owner).await {
             println!("[warn] could not greet you on Telegram: {e}");
         }
@@ -370,7 +375,7 @@ pub async fn wizard() -> anyhow::Result<()> {
     println!();
     voice_setup().await;
     on().await?;
-    println!("\nNext: open a new PowerShell window and run `claude` in any project; that session gets its own chat. `claudechat doctor` checks the rest (voice messages need ffmpeg and a Whisper model).");
+    println!("\nNext: open a new PowerShell window and run `claude` in any project; that session gets its own chat. `remoteagent doctor` checks the rest (voice messages need ffmpeg and a Whisper model).");
     Ok(())
 }
 
@@ -387,7 +392,7 @@ async fn voice_setup() {
     if !model.is_file() && ask("Voice messages need the Whisper model (about 830 MB). Download it now? (y/n)", Some("y")).to_lowercase().starts_with('y') {
         match download(crate::stt::MODEL_URL, &model).await {
             Ok(()) => println!("[ok] voice model saved in {}", model.display()),
-            Err(e) => println!("[warn] could not download the voice model ({e:#}): run `claudechat setup` again later"),
+            Err(e) => println!("[warn] could not download the voice model ({e:#}): run `remoteagent setup` again later"),
         }
     }
 }
@@ -419,7 +424,7 @@ async fn download(url: &str, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `claudechat doctor`: what is set up and what is missing, with the fix for each.
+/// `remoteagent doctor`: what is set up and what is missing, with the fix for each.
 pub async fn doctor() -> anyhow::Result<()> {
     let ok = |good: bool, what: &str, fix: &str| {
         if good {
@@ -439,15 +444,15 @@ pub async fn doctor() -> anyhow::Result<()> {
     let transport = crate::chat::transport();
     println!("       chat app: {transport}");
     for k in crate::chat::required_settings(&transport) {
-        ok(paths::setting(k).is_some(), k, "run `claudechat setup`");
+        ok(paths::setting(k).is_some(), k, "run `remoteagent setup`");
     }
-    ok(paths::bin().is_file(), "installed in ~/.claudechat/bin", "run `claudechat setup` (or `claudechat install`)");
-    ok(!paths::is_off(), "turned on", "run `claudechat on`");
+    ok(paths::bin().is_file(), "installed in ~/.remoteagent/bin", "run `remoteagent setup` (or `remoteagent install`)");
+    ok(!paths::is_off(), "turned on", "run `remoteagent on`");
     ok(profiles_can_run(), "PowerShell runs your profile (adds the channel to `claude`)", "run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` in PowerShell");
     ok(paths::which("ffmpeg").is_some(), "ffmpeg (voice messages)", "winget install Gyan.FFmpeg");
-    ok(crate::stt::model_path().is_file(), "Whisper model (voice messages)", "run `claudechat setup` (it downloads the model)");
+    ok(crate::stt::model_path().is_file(), "Whisper model (voice messages)", "run `remoteagent setup` (it downloads the model)");
     opt(crate::launch::has_warp(), "Warp", "sessions opened from the phone use a console window");
-    opt(crate::launch::has_claudeconnect(), "claudeconnect", "sessions get only the claudechat channel");
+    opt(crate::launch::has_claudeconnect(), "claudeconnect", "sessions get only the remoteagent channel");
     opt(paths::which("rclone").is_some(), "rclone (files over 8 MB go to Google Drive)", "bigger files cannot be shared");
     match tokio::time::timeout(std::time::Duration::from_secs(3), crate::ipc::oneshot(&crate::ipc::Msg::Status, true)).await {
         Ok(Ok(Some(crate::ipc::Msg::Info { text }))) => println!("[ok]   daemon: {text}"),
@@ -463,8 +468,8 @@ mod tests {
     #[test]
     fn profile_edit_is_idempotent_and_removable() {
         let base = "Set-Alias ll ls\n";
-        let once = edit_profile(base, Some("# >>> claudechat >>>\nX\n# <<< claudechat <<<"));
-        let twice = edit_profile(&once, Some("# >>> claudechat >>>\nX\n# <<< claudechat <<<"));
+        let once = edit_profile(base, Some("# >>> remoteagent >>>\nX\n# <<< remoteagent <<<"));
+        let twice = edit_profile(&once, Some("# >>> remoteagent >>>\nX\n# <<< remoteagent <<<"));
         assert_eq!(once, twice);
         assert!(once.starts_with("Set-Alias ll ls"));
         assert_eq!(edit_profile(&once, None), base);
@@ -474,7 +479,7 @@ mod tests {
     #[test]
     fn config_merge_replaces_keys() {
         let t = merge_config("", &[("A", "1".into())]);
-        assert!(t.starts_with("# claudechat"));
+        assert!(t.starts_with("# remoteagent"));
         let t2 = merge_config(&t, &[("A", "2".into()), ("B", "x".into())]);
         assert_eq!(crate::paths::parse_config(&t2), vec![("A".into(), "2".into()), ("B".into(), "x".into())]);
     }

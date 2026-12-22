@@ -2,7 +2,7 @@
 rem Runs cargo with what whisper.cpp needs to build (copied from claudeTalk): MSVC env, Ninja
 rem instead of MSBuild (MSBuild trips over 260-char paths in the Vulkan shader build), a short
 rem target dir, LLVM for bindgen and the Vulkan SDK.
-rem   build.cmd cargo build --release      (binary: C:\ccb\release\claudechat.exe)
+rem   build.cmd cargo build --release      (binary: C:\ccb\release\remoteagent.exe)
 rem   build.cmd cargo test --release
 setlocal
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"

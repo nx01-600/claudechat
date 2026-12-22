@@ -1,12 +1,12 @@
-//! Where claudechat keeps its files (~/.claudechat, or CLAUDECHAT_HOME) and its settings.
+//! Where remoteagent keeps its files (~/.remoteagent, or REMOTEAGENT_HOME) and its settings.
 
 use std::path::PathBuf;
 
 pub fn home() -> PathBuf {
-    if let Some(h) = std::env::var_os("CLAUDECHAT_HOME").filter(|h| !h.is_empty()) {
+    if let Some(h) = std::env::var_os("REMOTEAGENT_HOME").filter(|h| !h.is_empty()) {
         return PathBuf::from(h);
     }
-    dirs::home_dir().unwrap_or_default().join(".claudechat")
+    dirs::home_dir().unwrap_or_default().join(".remoteagent")
 }
 
 pub fn off_file() -> PathBuf {
@@ -18,7 +18,7 @@ pub fn is_off() -> bool {
 }
 
 pub fn bin() -> PathBuf {
-    home().join("bin").join("claudechat.exe")
+    home().join("bin").join("remoteagent.exe")
 }
 
 pub fn store() -> PathBuf {
@@ -33,7 +33,7 @@ pub fn log() -> PathBuf {
     home().join("daemon.log")
 }
 
-/// Settings written by `claudechat setup`: KEY=VALUE lines. Only your Windows account can read
+/// Settings written by `remoteagent setup`: KEY=VALUE lines. Only your Windows account can read
 /// your profile folder; environment variables (e.g. from wallenv) take precedence.
 pub fn config_file() -> PathBuf {
     home().join("config.env")

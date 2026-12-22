@@ -10,13 +10,13 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 const IDLE_UNLOAD: Duration = Duration::from_secs(15 * 60);
 const MODEL_FILE: &str = "ggml-large-v3-turbo-q8_0.bin";
-/// Where `claudechat setup` downloads the model from (whisper.cpp's own model repo).
+/// Where `remoteagent setup` downloads the model from (whisper.cpp's own model repo).
 pub const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin";
 
-/// CLAUDECHAT_WHISPER_MODEL, else claudeTalk's copy if there is one (same model, no second
-/// download), else ~/.claudechat/models (where `claudechat setup` downloads it).
+/// REMOTEAGENT_WHISPER_MODEL, else claudeTalk's copy if there is one (same model, no second
+/// download), else ~/.remoteagent/models (where `remoteagent setup` downloads it).
 pub fn model_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("CLAUDECHAT_WHISPER_MODEL") {
+    if let Some(p) = std::env::var_os("REMOTEAGENT_WHISPER_MODEL") {
         return p.into();
     }
     let talk = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("claudeTalk").join("models").join(MODEL_FILE);
@@ -44,7 +44,7 @@ fn pick_gpu() -> i32 {
 
 /// Whisper's initial prompt: the words it otherwise hears as "Cloud", "Sony" or "club de chat".
 fn vocabulary(names: &[String]) -> String {
-    let mut s = String::from("Claude, Claude Code, claudechat, claudeTalk, claudeconnect, Claude Chat, Sonnet 5.6, Opus, Haiku, Fable, Anthropic, GitHub, commit, deploy, Supabase, Roblox Studio, Rust");
+    let mut s = String::from("Claude, Claude Code, remoteagent, claudechat, claudeTalk, claudeconnect, Claude Chat, Sonnet 5.6, Opus, Haiku, Fable, Anthropic, GitHub, commit, deploy, Supabase, Roblox Studio, Rust");
     for n in names {
         s.push_str(", ");
         s.extend(n.chars().filter(|c| *c != '\0'));
@@ -85,7 +85,7 @@ impl Stt {
         let mut g = self.0.lock().unwrap();
         if g.ctx.is_none() {
             let path = model_path();
-            anyhow::ensure!(path.is_file(), "no Whisper model at {} (run `claudechat setup` to download it)", path.display());
+            anyhow::ensure!(path.is_file(), "no Whisper model at {} (run `remoteagent setup` to download it)", path.display());
             let device = pick_gpu();
             let load = |gpu: bool| {
                 let mut p = WhisperContextParameters::default();
@@ -121,7 +121,7 @@ fn decode(audio: &Path) -> anyhow::Result<Vec<f32>> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| anyhow::anyhow!("ffmpeg could not run ({e}): install it with `winget install Gyan.FFmpeg` and restart claudechat"))?;
+    let out = cmd.output().map_err(|e| anyhow::anyhow!("ffmpeg could not run ({e}): install it with `winget install Gyan.FFmpeg` and restart remoteagent"))?;
     anyhow::ensure!(out.status.success(), "ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }

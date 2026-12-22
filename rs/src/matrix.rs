@@ -30,7 +30,7 @@ const CHUNK: usize = 30_000;
 static SYNC_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn env(name: &str) -> anyhow::Result<String> {
-    paths::setting(name).with_context(|| format!("{name} is not set: run `claudechat setup` (or set it in wallenv)"))
+    paths::setting(name).with_context(|| format!("{name} is not set: run `remoteagent setup` (or set it in wallenv)"))
 }
 
 pub struct Matrix {
@@ -67,7 +67,7 @@ async fn login() -> anyhow::Result<Client> {
         }
         log("stored session rejected, logging in again");
     }
-    let mut login = client.matrix_auth().login_username(&user, &password).initial_device_display_name("claudechat");
+    let mut login = client.matrix_auth().login_username(&user, &password).initial_device_display_name("remoteagent");
     if let Some(s) = &saved {
         login = login.device_id(s.meta.device_id.as_str());
     }

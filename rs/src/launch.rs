@@ -1,7 +1,7 @@
 //! Opening Claude Code sessions from the phone.
 //!
 //! `open_tab` writes a Warp tab config and opens it (warp://tab_config/<name>); the tab runs
-//! `claudechat start ...`. `start` runs `claude` with the channel flags in the same console and
+//! `remoteagent start ...`. `start` runs `claude` with the channel flags in the same console and
 //! answers Claude Code's startup questions itself (trust this folder, development channels).
 
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ fn channel_args() -> Vec<String> {
         "--settings".into(),
         home.join("settings.json").to_string_lossy().into(),
         "--dangerously-load-development-channels".into(),
-        "server:claudechat".into(),
+        "server:remoteagent".into(),
     ]
     .into_iter()
     .chain(has_claudeconnect().then(|| "server:claudeconnect".into()))
@@ -41,7 +41,7 @@ pub fn has_warp() -> bool {
     Command::new("reg").args(["query", r"HKCR\warp"]).output().is_ok_and(|o| o.status.success())
 }
 
-/// Args for `claudechat start`: "new", "continue" or "resume" (with a session id).
+/// Args for `remoteagent start`: "new", "continue" or "resume" (with a session id).
 pub fn mode_args(mode: &str, session_id: Option<&str>) -> anyhow::Result<Vec<String>> {
     Ok(match mode {
         "" | "new" => vec![],
@@ -61,7 +61,7 @@ fn tab_configs() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"warp\Warp\data\tab_configs")
 }
 
-/// TOML for a Warp tab that runs `claudechat start <args>` in `dir` and closes when it ends.
+/// TOML for a Warp tab that runs `remoteagent start <args>` in `dir` and closes when it ends.
 /// Literal strings ('...') so Windows backslashes are not escapes.
 pub fn tab_toml(name: &str, dir: &Path, exe: &Path, args: &[String]) -> anyhow::Result<String> {
     let (d, e) = (dir.to_string_lossy(), exe.to_string_lossy());
@@ -83,13 +83,13 @@ pub fn open_tab(dir: &Path, args: &[String]) -> anyhow::Result<()> {
     std::fs::create_dir_all(&folder)?;
     // Old configs from earlier launches: Warp has read them already.
     for e in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with("claudechat-") {
+        if e.file_name().to_string_lossy().starts_with("remoteagent-") {
             let _ = std::fs::remove_file(e.path());
         }
     }
     // A fresh name each time: Warp caches a config it has already loaded.
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let name = format!("claudechat-{stamp}");
+    let name = format!("remoteagent-{stamp}");
     let exe = if paths::bin().is_file() { paths::bin() } else { std::env::current_exe()? };
     std::fs::write(folder.join(format!("{name}.toml")), tab_toml(&name, dir, &exe, args)?)?;
     shell_open(&format!("warp://tab_config/{name}"))
@@ -250,7 +250,7 @@ fn on_console<T>(pid: u32, dev: &str, f: impl FnOnce(windows_sys::Win32::Foundat
     }
 }
 
-/// `claudechat type <pid> <text>`: type `text` and Enter into the console of process `pid` (a
+/// `remoteagent type <pid> <text>`: type `text` and Enter into the console of process `pid` (a
 /// Claude Code session), as if someone typed it at the PC.
 pub fn type_into(pid: u32, text: &str) -> anyhow::Result<()> {
     let text: String = text.replace(['\r', '\n'], " ");
@@ -263,7 +263,7 @@ pub fn type_into(pid: u32, text: &str) -> anyhow::Result<()> {
     })
 }
 
-/// `claudechat keys <pid> <spec>`: press keys (see parse_keys) in the console of process `pid`,
+/// `remoteagent keys <pid> <spec>`: press keys (see parse_keys) in the console of process `pid`,
 /// one at a time so a menu redraws between them.
 pub fn keys_into(pid: u32, spec: &str) -> anyhow::Result<()> {
     let keys = parse_keys(spec).ok_or_else(|| anyhow::anyhow!("unknown keys: {spec} (use up, down, left, right, enter, esc, tab, space, backspace or numbers)"))?;
@@ -276,7 +276,7 @@ pub fn keys_into(pid: u32, spec: &str) -> anyhow::Result<()> {
     })
 }
 
-/// `claudechat screen <pid>`: the visible text of the console of process `pid`.
+/// `remoteagent screen <pid>`: the visible text of the console of process `pid`.
 pub fn read_screen(pid: u32) -> anyhow::Result<String> {
     use windows_sys::Win32::System::Console::{CONSOLE_SCREEN_BUFFER_INFO, COORD, GetConsoleScreenBufferInfo, ReadConsoleOutputCharacterW};
     on_console(pid, "CONOUT$", |h| unsafe {
@@ -295,7 +295,7 @@ pub fn read_screen(pid: u32) -> anyhow::Result<String> {
     })
 }
 
-/// Run `claudechat <args>` detached (no console of its own, so it can attach to a session's)
+/// Run `remoteagent <args>` detached (no console of its own, so it can attach to a session's)
 /// and return what it printed.
 fn detached(args: &[&str]) -> anyhow::Result<String> {
     use std::os::windows::process::CommandExt;
@@ -639,16 +639,16 @@ pub async fn accept_startup(pid: u32, trust: bool) {
 /// How long a session opened from the phone gets to link up before Claude Chat hears about it.
 const CONNECT_WITHIN: Duration = Duration::from_secs(120);
 
-/// `claudechat start [claude args]`: run claude with the channels and answer its startup
+/// `remoteagent start [claude args]`: run claude with the channels and answer its startup
 /// questions (the owner asked for this folder, so trusting it is theirs too). If the session has
 /// not linked up after CONNECT_WITHIN, Claude Chat gets the end of its screen.
 pub async fn start(args: Vec<String>) -> anyhow::Result<()> {
     let dir = std::env::current_dir()?;
     let mut cmd = tokio::process::Command::new("claude");
     // Opened from the phone: away mode, nothing worth writing in the terminal.
-    cmd.arg("--dangerously-skip-permissions").args(&args).args(channel_args()).env("CLAUDECONNECT_CHANNEL", "1").env("CLAUDECHAT_REMOTE", "1");
+    cmd.arg("--dangerously-skip-permissions").args(&args).args(channel_args()).env("CLAUDECONNECT_CHANNEL", "1").env("REMOTEAGENT_REMOTE", "1");
     // A Warp the hub started carries the hub's Claude Code variables: not this session's.
-    for v in ["CLAUDECHAT_HUB", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PROJECT_DIR", "CLAUDECODE"] {
+    for v in ["REMOTEAGENT_HUB", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PROJECT_DIR", "CLAUDECODE"] {
         cmd.env_remove(v);
     }
     let mut child = cmd.spawn().context("starting claude (is it on PATH?)")?;
@@ -703,11 +703,11 @@ pub async fn start(args: Vec<String>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    // Read from a Warp tab with `claudechat screen` (Claude Code 2.1.332).
+    // Read from a Warp tab with `remoteagent screen` (Claude Code 2.1.332).
     const CHANNELS_DIALOG: &str = "  WARNING: Loading development channels
   --dangerously-load-development-channels is for local channel development only. Do not use this option to run channels you have downloaded off the internet.
   Please use --channels to run a list of approved channels.
-  Channels: server:claudechat
+  Channels: server:remoteagent
   > 1. I am using this for local development
     2. Exit
   Enter to confirm · n to cancel
@@ -731,7 +731,7 @@ mod tests {
         assert!(mode_args("otro", None).is_err());
     }
 
-    // Real screens (Claude Code 2026-11, read with `claudechat screen`).
+    // Real screens (Claude Code 2026-11, read with `remoteagent screen`).
     const MODEL_MENU: &str = "     https://cmem.ai/pro?from=session-start
 ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔ Advisor Tool (experimental) is on and may use more tokens · /advisor ▔
    Select model
@@ -933,9 +933,9 @@ mod tests {
 
     #[test]
     fn toml_uses_literal_strings() {
-        let t = tab_toml("claudechat-1", Path::new(r"C:\Users\x\Mi Proyecto"), Path::new(r"C:\b\claudechat.exe"), &["-c".into()]).unwrap();
+        let t = tab_toml("remoteagent-1", Path::new(r"C:\Users\x\Mi Proyecto"), Path::new(r"C:\b\remoteagent.exe"), &["-c".into()]).unwrap();
         assert!(t.contains(r"directory = 'C:\Users\x\Mi Proyecto'"));
-        assert!(t.contains(r#"commands = ['& "C:\b\claudechat.exe" start -c; exit']"#));
+        assert!(t.contains(r#"commands = ['& "C:\b\remoteagent.exe" start -c; exit']"#));
         assert!(tab_toml("n", Path::new(r"C:\it's"), Path::new("x"), &[]).is_err());
     }
 }
